@@ -47,7 +47,9 @@ export default defineConfig({
       },
       workbox: {
         globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
-        navigateFallbackDenylist: [/^\/v1\//, /^\/health/, /^\/dashboard/, /^\/api\//],
+        // The native HUD starts with its local server. Always load that build's
+        // index on launch, even when a previous PWA build is still in cache.
+        navigateFallbackDenylist: [/^\/v1\//, /^\/health/, /^\/dashboard/, /^\/api\//, /^\/ultron\?app=1(?:&|$)/],
       },
     }),
   ],

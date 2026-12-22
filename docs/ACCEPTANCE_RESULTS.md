@@ -64,3 +64,14 @@ ElevenLabs uses the existing sentence-level WAV synthesis adapter. Natural provi
 Final live sequence: ten consecutive requests completed. Time, capabilities, model identity, Calculator opening, active-window controls, explicit local image observation, arithmetic, preference write, preference recall and a one-minute presentation reminder. Read-only inspection of the runtime database confirmed the preference exists and the presentation reminder was marked delivered. The arithmetic response mentioned Calculator after a desktop task, so explicit arithmetic, remember and common relative reminder commands were given deterministic routing to avoid stale context and unnecessary inference.
 
 Final post-restart smoke test passed the new deterministic arithmetic (`12 plus 30 is 42`), stored preference response and runtime model identity. ECHO remained running in Offline mode with 4,529 MiB available RAM at the end of the smoke test.
+
+## Onboarding repair — 2026-12-22
+
+The owner reported legacy Ultron and weather examples and a loop between pages five and six. The original tour sent Finish back to voice enrollment whenever the voice profile was incomplete. The loop was reproduced in an isolated Edge window before the repair.
+
+- All six pages now use ECHO instructions and current local examples. Voice enrollment is optional and remains accessible from Settings.
+- The rebuilt HUD passed the installed Edge regression in `scripts/check_echo_tour.py` against the local server. The checks covered all six pages, Back, Finish, saved completion on reopening, replay, the direct voice-setup entry point, Skip setup, Space and Escape. An existing voice profile and an unavailable voice endpoint were simulated. The three read-aloud prompts came from the real backend. No audio was recorded or profile modified.
+- The 400 × 460 viewport exposed overlapping HUD controls. The compact layout and scrollable tour body were corrected and retested. Next and Finish were fully visible for the complete flow.
+- The production frontend build and 164 frontend tests passed. The native launcher now resolves the compiled API HUD on reopening and its service worker excludes the native HUD navigation from the cached page fallback.
+- Ollama was unavailable during a subsequent live launch. Its existing configured model directory was located and the installed service restored, with `qwen3.5:4b` and `qwen2.5-coder:7b` listed. The ECHO API returned HTTP 200. No model was downloaded.
+- Real desktop verification passed through Windows UI Automation on the native ECHO Edge app window. After reopening via the corrected launcher, the tour was replayed from Settings. Five Next button invocations and one Finish invocation succeeded. All three tour navigation buttons disappeared and the HUD Settings button remained accessible.

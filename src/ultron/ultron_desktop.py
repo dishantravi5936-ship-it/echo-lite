@@ -151,10 +151,14 @@ def _is_ultron(port: int) -> bool:
 
 
 def _is_hud(port: int) -> bool:
+    # FastAPI binds IPv4. Probe it directly, keeping the browser's localhost
+    # origin (including its saved tour flag) unchanged.
+    static_hud = ECHO_LITE and os.environ.get("ULTRON_STATIC_HUD") == "1"
+    host = "127.0.0.1" if static_hud else "localhost"
     try:
         return (
             f"<title>{APP_NAME}</title>"
-            in httpx.get(f"http://localhost:{port}/", timeout=2).text
+            in httpx.get(f"http://{host}:{port}/", timeout=2).text
         )
     except httpx.HTTPError:
         return False
@@ -881,10 +885,16 @@ def open_hud() -> None:
     def go():
         # Wait for Ultron's own HUD. Another app (e.g. a different vite site) may hold
         # the default port, so check the page itself, not just that the port is open.
+        # A second launch does not inherit ensure_services()'s environment.
+        # Reopen the compiled HUD on the API origin, never a stale Vite tour.
+        static_hud = ECHO_LITE and os.environ.get("ULTRON_STATIC_HUD") == "1"
         url = HUD
         for _ in range(120):
             env = os.environ.get("ULTRON_HUD_PORT", "")
-            ports = [int(env)] if env.isdigit() else range(5173, 5183)
+            if static_hud:
+                ports = [int(env) if env.isdigit() else _api_port()]
+            else:
+                ports = [int(env)] if env.isdigit() else range(5173, 5183)
             port = next((p for p in ports if _is_hud(p)), None)
             if port:
                 url = (
@@ -892,6 +902,10 @@ def open_hud() -> None:
                 )
                 break
             time.sleep(1)
+        else:
+            if static_hud:
+                log.error("ECHO could not find the compiled desktop HUD")
+                return
         if EDGE:  # fixed exe paths, arg lists, no shell (semgrep false positive)
             subprocess.Popen(
                 [str(EDGE), f"--app={url}", "--window-size=1280,820"],  # nosemgrep
@@ -1185,7 +1199,7 @@ class UltronApp:
         "starting": (110, 110, 110),
     }
     TIPS = {
-        "idle": 'Ultron: say "Ultron"',
+        "idle": 'ECHO: say "Hey ECHO"' if ECHO_LITE else 'Ultron: say "Ultron"',
         "follow": "Ultron: listening for your follow-up",
         "hearing": "Ultron: hearing you",
         "thinking": "Ultron: thinking",
@@ -1328,7 +1342,7 @@ class UltronApp:
                 checked=lambda _i: self.s.get("widget", True),
             ),
             Item(
-                'Listening ("Hey ECHO" / "Ultron")' if ECHO_LITE else 'Listening ("Ultron")',
+                'Listening ("Hey ECHO")' if ECHO_LITE else 'Listening ("Ultron")',
                 self._toggle("listening"),
                 checked=lambda _i: self.s["listening"],
             ),

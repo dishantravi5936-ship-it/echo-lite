@@ -268,9 +268,8 @@ export function UltronPage() {
     } catch (error) { setEchoNotice((error as Error).message); }
   };
 
-  // First run: the setup tour (step VOICE records the owner's voice). null = closed.
+  // Keep the existing completion key so returning desktop users stay on the HUD.
   const [tour, setTour] = useState<number | null>(() =>
-    // The tour is about the PC (and records your voice in the browser): not on the phone.
     onPhone() || localStorage.getItem('ultron.toured') ? null : 0,
   );
   const tourRef = useRef(tour);
@@ -304,8 +303,8 @@ export function UltronPage() {
   const pollRef = useRef<(() => void) | null>(null);
   tourRef.current = tour;
   const closeTour = useCallback(() => {
-    localStorage.setItem('ultron.toured', '1');
     setTour(null);
+    try { localStorage.setItem('ultron.toured', '1'); } catch { /* Storage may be full. */ }
   }, []);
   type Action = { ts: number; channel: string; tool: string; args: string; result: string };
   const [actions, setActions] = useState<Action[] | null>(null);
@@ -1207,6 +1206,11 @@ export function UltronPage() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      // Leave Space to the focused tour button, and never exit the HUD from setup.
+      if (tourRef.current !== null) {
+        if (e.key === 'Escape') closeTour();
+        return;
+      }
       const typing = (e.target as HTMLElement)?.closest('input, textarea, select');
       if (e.code === 'Space' && !typing) {
         e.preventDefault();
@@ -1222,10 +1226,10 @@ export function UltronPage() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [actions, navigate, onCore, showSettings, shutdown]);
+  }, [actions, closeTour, navigate, onCore, showSettings, shutdown]);
 
   useEffect(() => () => shutdown(), [shutdown]);
-  // The setup's sentences start with "Ultron": don't answer them.
+  // Don't answer the wake phrases in the voice enrollment samples.
   useEffect(() => {
     if (tour !== null) {
       interrupt();
@@ -1416,7 +1420,7 @@ export function UltronPage() {
     idle: 'Standby',
     listening:
       settings.wakeWord && now.getTime() >= awakeUntil
-        ? 'Listening for Hey ECHO / Ultron'
+        ? 'Listening for Hey ECHO'
         : settings.wakeWord
           ? `Listening · follow-up ${Math.max(0, Math.ceil((awakeUntil - now.getTime()) / 1000))}s`
           : 'Listening',
@@ -1884,7 +1888,7 @@ export function UltronPage() {
             </label>
             <label className="jv-check">
               <input type="checkbox" checked={settings.wakeWord} onChange={(e) => update({ wakeWord: e.target.checked })} />
-              Say Hey ECHO or Ultron to start (follow-ups within 30 s don’t need it)
+              Say “Hey ECHO” to start (follow-ups within 30 s don’t need it)
             </label>
 
             <fieldset>
@@ -2238,6 +2242,7 @@ const CSS = `
 .jv-mic.on{background:var(--acc);color:#001018;border-color:var(--acc);box-shadow:0 0 18px color-mix(in srgb,var(--acc) 60%,transparent)}
 .jv-scrim{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;justify-content:flex-end;z-index:10;animation:jv-fade .2s ease-out}
 .jv-drawer{width:min(380px,100%);height:100%;overflow-y:auto;display:flex;flex-direction:column;gap:18px;padding:20px 22px;background:#061118;border-left:1px solid var(--line);animation:jv-slide .25s ease-out}
+.jv-drawer>*{flex:none}
 .jv-drawer-head{display:flex;justify-content:space-between;align-items:center}
 .jv-actions{width:min(520px,100%)}
 .jv-actions ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:10px}
@@ -2260,7 +2265,8 @@ const CSS = `
 .jv-reset{height:44px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--muted);cursor:pointer}
 .jv-reset:hover{color:var(--text);border-color:var(--acc)}
 .jv-tour-scrim{justify-content:center;align-items:center;z-index:20;background:rgba(0,0,0,.6)}
-.jv-tour{width:min(560px,calc(100% - 32px));max-height:calc(100% - 48px);overflow-y:auto;gap:12px;padding:24px 28px;font-size:15px;line-height:1.55;color:var(--text)}
+.jv-tour{width:min(560px,calc(100% - 32px));max-height:calc(100% - 48px);gap:12px;padding:24px 28px;font-size:15px;line-height:1.55;color:var(--text)}
+.jv-tour-body{display:grid;gap:12px;overflow-y:auto;overscroll-behavior:contain;padding:4px}
 .jv-tour h2{margin:0;font:600 15px/1.2 "Cascadia Mono",Consolas,monospace;letter-spacing:.25em;text-transform:uppercase;color:var(--acc)}
 .jv-tour p,.jv-tour ul{margin:0;color:var(--muted)}
 .jv-tour ul{padding-left:20px;display:flex;flex-direction:column;gap:6px}
@@ -2271,9 +2277,15 @@ const CSS = `
 .jv-tour-dots .done{background:color-mix(in srgb,var(--acc) 50%,transparent)}
 .jv-tour-dots .on{background:var(--acc)}
 .jv-tour-count{color:var(--muted);font-size:12px;letter-spacing:.08em}
-.jv-tour-foot{display:flex;gap:10px;margin-top:8px}
+.jv-tour-foot{display:flex;flex:none;gap:10px;margin-top:8px}
 .jv-tour-foot span{flex:1}
 .jv-tour .jv-reset{padding:0 18px}
+@media (max-width:460px){
+  .jv-tour{padding:16px}
+  .jv-tour-foot{gap:6px}
+  .jv-tour .jv-reset{padding:0 10px}
+  .jv-tour .jv-skills div{grid-template-columns:1fr;gap:0}
+}
 .jv-go{border-color:var(--acc)!important;color:var(--text)!important;background:color-mix(in srgb,var(--acc) 18%,transparent)!important}
 .jv-go:disabled{opacity:.4;cursor:default}
 .jv-skills{margin:0;display:flex;flex-direction:column;gap:8px}
@@ -2301,6 +2313,17 @@ const CSS = `
   .jv-log{position:static;order:2;width:100%;max-height:28vh}
   .jv-core{width:min(70vw,46vh)}
   .jv-clock{display:none}
+}
+@media (max-width:640px){
+  .jv-top{flex-direction:column;gap:8px;padding:10px}
+  .jv-top-right{gap:6px;flex-wrap:wrap;justify-content:center}
+  .jv-echo-logo{width:32px;height:32px}
+  .jv-brand{font-size:16px}
+  .jv-sub{font-size:10px}
+}
+@media (max-width:1023px), (max-height:600px){
+  .jv-stage{overflow-y:auto;justify-content:safe center}
+  .jv-core-wrap,.jv-log{flex:none}
 }
 @media (prefers-reduced-motion:reduce){
   .jv-rings g,.jv-dots,.jv-dot{animation:none!important}
