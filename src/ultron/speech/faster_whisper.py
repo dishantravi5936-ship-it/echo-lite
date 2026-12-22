@@ -118,7 +118,7 @@ class FasterWhisperBackend(SpeechBackend):
                 with tmp:
                     tmp.write(audio)
 
-                kwargs = {}
+                kwargs = {"vad_filter": True, "initial_prompt": "ECHO, Ultron, Chrome, YouTube, Notepad, Calculator, reminders."} if os.environ.get("ECHO_LITE") == "1" else {}
                 if language:
                     kwargs["language"] = language
                 if hotwords := os.environ.get("ULTRON_STT_HOTWORDS", "").strip():

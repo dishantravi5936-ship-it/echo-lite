@@ -34,3 +34,30 @@ RSS sums can count shared pages more than once. Logical file sizes include cache
 | Memory guard | Cold inference defers below 1,800 MiB available; warm calls require at least 1,024 MiB and stop on severe pressure (<600 MiB). Ollama's native local path uses 3,072 token context, 200 predicted tokens and 20 s idle residency. |
 
 The resource data reflects the machine's changing background usage; a full qualification benchmark of the final release remains pending. The independent Ollama daemon is reused and its model is never copied. A normal application restart and one verified prior process tree shutdown were observed. A final owner-driven exit/cleanup test remains pending.
+
+## ECHO release sprint - 2026-12-22
+
+| Check | Actual observation |
+| --- | --- |
+| Release idle process tree | Six owned processes, 1,065 MiB summed RSS, 2,456 MiB summed Windows private committed memory, 10.9% summed one-second CPU sample. Browser renderer processes outside the owned tree are excluded. |
+| Idle GPU and model | 0 / 6,144 MiB reported by `nvidia-smi`; Ollama running model list empty after idle release. |
+| Available RAM | Initial busy machine reached 337 MiB during deterministic GUI tests; later idle sample 2,935 MiB. Cold inference guard remains 1,800 MiB and warm guard 1,024 MiB. User-assisted closure of unused applications and elimination of the extra Vite watcher improved availability; background usage changes continuously. |
+| Static HUD | Production TypeScript/Vite build passed; approximately 3 MiB logical files, served by native API with no Vite watcher. |
+| Python environment | Approximately 1,493 MiB logical files, reused unchanged as an isolated installation. |
+| Deterministic capabilities and model identity | 0.07 s and 0.04 s respectively in final live API test. |
+| Open Notepad | 0.51 s; actual process observed. |
+| Save/preview known document | 2.23 s for verified Notepad window, actual file contents checked. |
+| Active window and visible document | 0.63 s window observation, 0.37 s actual owned-document text reading. |
+| Chrome and YouTube | 9.35 s cold browser launch and navigation, 4.03 s search; 2.31 s selected video playback, 2.18 s pause. Actual DOM URL and video playback state checked. |
+| Local reasoning | 13.03 s first text / 14.11 s total cold, 0.61 s first text / 1.16 s total warm follow-up. Lowest observed available RAM during these turns 1,769 MiB. |
+| Native Pilot | 22.96 s for real Calculator sequence; independent display read returned 42. |
+| Local speech | 0.75 s SAPI synthesis, 2.9 s CPU Whisper transcription (including first model initialization) on a 1.74 s synthetic public test utterance. Physical voice latency remains unmeasured. |
+| Cloud-key failure | Missing Gemini key returned actual local fallback in 18.71 s including cold inference; ElevenLabs preview returned HTTP 503. |
+
+Existing caches inspected: `D:\.cache\uv`, `D:\.cache\uv-python`, `D:\.cache\npm`, `D:\.cache\ms-playwright`, and the already cached Whisper files in the user's Hugging Face cache. Launcher retains the D: cache paths for future dependencies and reuses the existing Whisper cache and Ollama weights in place. No model was downloaded or moved.
+
+Final clean exit retest: six owned processes exited, the ECHO API stopped, independent Ollama remained on port 11434, available RAM rose from 4,369 MiB to 5,367 MiB. Real local vision probe on the installed Qwen model returned the correct red-square color in 32.36 s (32.32 s first token, 4,380 MiB minimum available RAM). Actual active-window Calculator image interpretation completed in 18.56 s with 3,200 MiB minimum available RAM. The fast accessibility observation completed in 0.22 s. Image processing is explicitly opt-in and subject to a separate RAM threshold.
+
+Ten consecutive live requests finished in one conversation using the final compiled release. Startup available RAM was 4,819 MiB; minimum observed available RAM across the sequence was 2,844 MiB (the final reminder). The explicit visual pass took 18.56 s, the subsequent cold arithmetic inference 15.26 s, preference write 4.06 s, recall 1.43 s and reminder 3.28 s. Simple time and identity commands took 0.04-0.06 s. Following these measurements, simple arithmetic, preference and reminder actions were routed directly through native deterministic operations.
+
+Final deterministic post-restart calls: arithmetic 0.04 s, preference storage 0.08 s, actual model identity 0.06 s; 4,529 MiB available RAM after the calls.

@@ -317,16 +317,53 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         key = re.sub(
             r"^(the|my)\s+|\s+(browser|app|application|program)$", "", target.lower()
         ).strip()
+        if not _MAC and key in ("chrome", "google chrome", "edge", "microsoft edge"):
+            from ultron.server.browser_control import installed_browser
+            import subprocess
+            browser = "chrome" if "chrome" in key else "edge"
+            executable = installed_browser(browser)
+            if executable is None:
+                return f"{browser.title()} is not installed."
+            if hwnd := _running(browser):
+                from ultron.server.desktop_control import focus
+                if focus(hwnd):
+                    return f"Focused {browser.title()}."
+            subprocess.Popen([str(executable)], shell=False)
+            for _ in range(15):
+                if hwnd := _running(browser):
+                    return f"Opened {browser.title()}."
+                time.sleep(0.2)
+            return f"Started {browser.title()}, waiting for its window."
         # Already open? Bring it forward rather than start one more copy each time.
         if not re.search(r"\bnew\b|\banother\b", said, re.I) and (
             hwnd := _running(key)
         ):
             from ultron.server.desktop_control import focus
 
-            focus(hwnd)
-            return f"{target} was already open; I brought it to the front."
+            if focus(hwnd):
+                return f"{target} was already open; I brought it to the front."
+            return f"{target} is open, but Windows did not grant focus."
         if key in _ALIASES and not _MAC:  # the list holds Windows targets
-            open_path(_ALIASES[key])  # a fixed allow-list target
+            if key in {"vs code", "vscode", "visual studio code"}:
+                roots = [Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/Microsoft VS Code", Path(os.environ.get("ProgramFiles", "")) / "Microsoft VS Code"]
+                code = next((root / "Code.exe" for root in roots if (root / "Code.exe").is_file()), None)
+                if code:
+                    import subprocess
+                    subprocess.Popen([str(code)], shell=False)
+                else:
+                    link = _start_menu_shortcuts().get("visual studio code")
+                    if link:
+                        open_path(str(link))
+                    else:
+                        return "VS Code was not found in its installed locations or Start Menu."
+            else:
+                open_path(_ALIASES[key])  # a fixed allow-list target
+            if key in {"notepad", "calculator", "calc", "explorer", "file explorer", "vs code", "vscode", "visual studio code"}:
+                for _ in range(15):
+                    if _running(key):
+                        return f"Opened {target}."
+                    time.sleep(0.2)
+                return f"Started {target}, but its window was not yet verified."
             return f"Opened {target}."
         lnks = _start_menu_shortcuts()
         hit = lnks.get(key)
@@ -350,6 +387,24 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
         if not raw:
             return "Nothing to open."
         looks_url = "." in raw.split()[0] and " " not in raw
+        if os.environ.get("ECHO_LITE") == "1":
+            from ultron.server import echo_actions, echo_settings
+            if echo_settings.get()["mode"] != "hybrid":
+                return "Online browsing requires Hybrid mode."
+            explicit = re.search(r"\b(?:in|using|with) (chrome|edge)\b", said, re.I)
+            browser = explicit[1].lower() if explicit else echo_settings.get()["browser"]
+            if not looks_url:
+                if raw.casefold() not in said.casefold():
+                    return "Please state the exact public search query to send to the browser."
+                return echo_actions._browser_job("google", raw, browser)
+            address = raw if raw.startswith(("http://", "https://")) else f"https://{raw}"
+            parsed = urlparse(address)
+            if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+                return "That is not a public web address."
+            public_name = parsed.hostname.removeprefix("www.").split(".")[0]
+            if public_name.casefold() in said.casefold() and (not parsed.query or raw.casefold() in said.casefold()):
+                return echo_actions._browser_job("open", address, browser)
+            return {"confirm": f"Open {parsed.hostname} in {browser.title()}? Say yes or cancel.", "action": "open_url", "args": {"url": address, "browser": browser}}
         if not looks_url:
             webbrowser.open(f"https://www.google.com/search?q={quote_plus(raw)}")
             return f"Searching Google for {raw}."
@@ -457,6 +512,9 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 def execute(action: str, args: dict[str, Any]) -> str:
     """Run a user-approved action prepared by run()."""
     if action == "open_url":
+        if os.environ.get("ECHO_LITE") == "1":
+            from ultron.server import echo_actions
+            return echo_actions._browser_job("open", args["url"], args.get("browser"))
         webbrowser.open(args["url"])
         return f"Opened {urlparse(args['url']).hostname}."
 

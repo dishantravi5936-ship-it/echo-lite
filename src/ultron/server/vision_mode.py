@@ -84,6 +84,8 @@ def look(
     text = prompt or PROMPT.format(q=question.strip()[:400] or "What do you see?")
     from ultron.server import ultron_brain
     direct_local = ultron_brain._direct_ollama(ultron_brain._endpoint(ultron_brain.BRAIN_MODEL)[0])
+    if os.environ.get("ECHO_LITE") == "1" and os.environ.get("ECHO_QUALIFIED_VISION") != "1":
+        return "Image-model interpretation is not qualified on this laptop. Screen observation uses local Windows accessibility."
     keys = {} if direct_local else _load_keys()
     providers = [] if direct_local else CLOUD
     for base, key_name, model in sorted(providers, key=lambda c: prefer not in c[2]):
@@ -124,8 +126,12 @@ def look(
             logger.warning("Vision %s failed: %s", model, type(exc).__name__)
     if not local:
         return ""
-    if direct_local and (low_memory := ultron_brain._local_memory_message()):
-        return low_memory
+    if direct_local:
+        import psutil
+        if psutil.virtual_memory().available < 2100 * 2**20:
+            return "Available memory is too low for local image interpretation."
+        if low_memory := ultron_brain._local_memory_message():
+            return low_memory
     from ultron.server.assistant_tools import LOCAL_URL, VISION_KEEP, VISION_MODEL
 
     r = httpx.post(
@@ -136,6 +142,7 @@ def look(
             "stream": False,
             "think": False,
             "keep_alive": VISION_KEEP,
+            **({"options": {"num_ctx": 2048, "num_predict": 150}} if os.environ.get("ECHO_LITE") == "1" else {}),
             "messages": [{"role": "user", "content": text, "images": [b64]}],
         },
     )

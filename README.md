@@ -1,18 +1,24 @@
-# ECHO Lite development checkout
+# ECHO Lite
 
-This fork is qualifying the original OpenUltron desktop application on the Windows mini-project laptop before any branding changes. The original HUD, companion, wake phrase and voice pipeline are retained.
+ECHO Lite is an independent Windows desktop assistant built on OpenUltron and OpenJarvis. It retains the native floating companion, animated HUD, local speech pipeline, desktop accessibility tools and Pilot mode, with an ECHO-branded interface and a lightweight production HUD.
 
-**Launch from `D:\echo-lite`:**
+## Launch the demo
 
-```cmd
-"Start Ultron.cmd"
-```
+Double-click `launch-echo.cmd` in `D:\echo-lite`, or run it from the repository. The installed Python 3.12 environment and Ollama `qwen3.5:4b` are reused. The compiled HUD is served directly by the existing FastAPI server. `launch-echo.cmd --diagnostic` retains a console and the runtime logs are in `D:\echo-lite-config`.
 
-Prerequisites are the isolated Python 3.12 environment and the checked-in frontend lockfile dependencies, plus an already running local Ollama service containing `qwen3.5:4b`. For a fresh environment, use the upstream [voice-assistant setup guide](docs/getting-started/voice-assistant.md) and reuse the installed model. The launcher isolates runtime state in `D:\echo-lite-config`, selects the existing model, uses local speech and skips OmniRoute. On a low-memory machine it may defer model inference while deterministic commands remain available.
+Say **Hey ECHO**, or use the original **Ultron** fallback. Try the time, opening Notepad, writing a short introduction about artificial intelligence, saving it as a filename, or asking what is on your screen. Documents created by the scoped demo workflow are saved in `D:\echo-lite-config\demo-workspace`.
 
-[Acceptance results](docs/ACCEPTANCE_RESULTS.md) | [Resource measurements](docs/RESOURCE_BENCHMARKS.md) | [Architecture](learning/ARCHITECTURE.md) | [Third-party notices](THIRD_PARTY_NOTICES.md)
+- Offline mode uses local Ollama and Windows speech, with native PC actions and active-window accessibility. It blocks assistant-initiated online browsing and cloud reasoning.
+- Hybrid mode enables explicit website actions. Say `Open YouTube in Chrome`, `Search for Python tutorials`, `Play the first video`, and `Pause it`. The existing visible browser automation worker uses the explicitly selected installed browser and its own isolated profile.
+- Optional Gemini and ElevenLabs credentials can be configured by double-clicking `configure-cloud.cmd` and entering the keys in hidden local prompts. No API keys belong in this repository. In Hybrid mode, `Ask Gemini: <public question>` sends only the explicitly entered public question to Gemini. Approved public replies can use ElevenLabs, with Windows SAPI fallback. Actual provider credentials and quotas must be tested by the owner.
+- Use the Screen button for the active window's Windows accessibility information. Webcam is independent and optional. For optional local image interpretation say `Describe my active window visually`. This captures only the visible active window in memory and requires sufficient RAM. The fast Screen action continues to use accessibility.
+- Use Stop or the tray's Stop speech option to interrupt playback. Quit ECHO through the HUD or tray.
 
-The upstream project documentation and attribution follow below.
+For a source change that affects the HUD, rebuild with the existing dependencies from `frontend` using `VITE_ULTRON_DIRECT_LOCAL=1` and `VITE_ULTRON_LOCAL_MODEL=qwen3.5:4b`, then `npm.cmd run build`. The Windows launcher falls back to the original development HUD when no static build is present.
+
+[Acceptance results](docs/ACCEPTANCE_RESULTS.md) | [Resource measurements](docs/RESOURCE_BENCHMARKS.md) | [Architecture](learning/ARCHITECTURE.md) | [Handover](learning/WHAT_WE_BUILT.md) | [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+The original upstream documentation and attribution follow.
 
 ---
 

@@ -135,3 +135,27 @@ if __name__ == "__main__":
         )
         open(sys.argv[1], "wb").write(wav_bytes(a, r))
         print("wrote", sys.argv[1])
+
+
+def sapi_wav(text: str) -> bytes:
+    """Synthesize a local Windows voice into a disposable WAV for the HUD."""
+    import tempfile
+    from pathlib import Path
+    import comtypes
+    import comtypes.client
+
+    comtypes.CoInitialize()
+    try:
+        with tempfile.TemporaryDirectory(prefix="echo-speech-") as directory:
+            path = Path(directory) / "reply.wav"
+            voice = comtypes.client.CreateObject("SAPI.SpVoice")
+            stream = comtypes.client.CreateObject("SAPI.SpFileStream")
+            stream.Open(str(path), 3, False)
+            try:
+                voice.AudioOutputStream = stream
+                voice.Speak(text, 0)
+            finally:
+                stream.Close()
+            return path.read_bytes()
+    finally:
+        comtypes.CoUninitialize()

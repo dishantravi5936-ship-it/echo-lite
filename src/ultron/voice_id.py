@@ -31,9 +31,9 @@ MIN_SECONDS = 0.8  # shorter clips ("yes", "stop") can't be judged: let them thr
 SR = 16000
 # Read-aloud lines for learning a voice, like phone assistants use.
 LINES = [
-    "Ultron, what's the weather like today?",
-    "Ultron, open my email and read the latest message.",
-    "Ultron, set a timer for ten minutes and remind me to stretch.",
+    "Hey ECHO, what time is it today?",
+    "Hey ECHO, open Notepad and write a short introduction.",
+    "Hey ECHO, set a reminder for ten minutes and remind me to stretch.",
 ]
 
 
@@ -83,11 +83,18 @@ def ensure_model() -> bool:
         if MODEL.exists():
             if hashlib.sha256(MODEL.read_bytes()).hexdigest() == SHA256:
                 return True
+            import os
+            if os.environ.get("ECHO_LITE") == "1":
+                log.warning("Cached voice model checksum mismatch; existing file preserved")
+                return False
             log.warning(
                 "Cached voice model didn't match its checksum; downloading again"
             )
             MODEL.unlink()
 
+        import os
+        if os.environ.get("ECHO_LITE") == "1":
+            return False  # Existing cached speaker model only, no implicit download.
         DIR.mkdir(parents=True, exist_ok=True)
         tmp = MODEL.with_suffix(".part")
         r = httpx.get(URL, follow_redirects=True, timeout=120)

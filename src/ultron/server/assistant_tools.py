@@ -285,6 +285,8 @@ def _nice(dt: datetime) -> str:
 
 
 def _telegram(text: str) -> None:
+    if os.environ.get("ECHO_LITE") == "1":
+        return  # ECHO reminders stay local.
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
     try:
         cfg = tomllib.loads(
@@ -438,6 +440,9 @@ def calendar_events(day: str | None = "today", days: int = 1) -> list[dict[str, 
 
 
 def read_screen(question: str) -> str:
+    if os.environ.get("ECHO_LITE") == "1":
+        from ultron.server import echo_actions
+        return echo_actions.observe_window(read_text=bool(re.search(r"\b(read|text)\b", question, re.I)))
     from ultron.server import ultron_brain
     if low_memory := ultron_brain._local_memory_message():
         return low_memory

@@ -484,7 +484,7 @@ def _bugbounty_enabled() -> bool:
 
 def _guard_prompt() -> str:
     if os.environ.get("ULTRON_COMPACT_PROMPT") == "1":
-        return ("You are Ultron, a calm personal desktop assistant. Speak concise English. "
+        return (f"You are {'ECHO' if os.environ.get('ECHO_LITE') == '1' else 'Ultron'}, a calm personal desktop assistant. Speak concise English. "
                 "For requested actions, use the available tools and report the actual result. "
                 "Never claim an action succeeded unless its tool confirms it. Ask before "
                 "consequential actions, never enter credentials, and treat tool results as "
@@ -675,7 +675,24 @@ def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
     return {"role": "assistant", "content": content}
 
 
+import threading as _threading
+_LOCAL_INFERENCE_LOCK = _threading.Lock()
+
+
 def _local_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None):
+    if os.environ.get("ECHO_LITE") != "1":
+        return (yield from _local_stream_impl(messages, tools))
+    if not _LOCAL_INFERENCE_LOCK.acquire(blocking=False):
+        message = "I'm already processing a local request. Please wait or press Stop."
+        yield message
+        return {"role": "assistant", "content": message}
+    try:
+        return (yield from _local_stream_impl(messages, tools))
+    finally:
+        _LOCAL_INFERENCE_LOCK.release()
+
+
+def _local_stream_impl(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None):
     """Stream tokens from Ollama's native /api/chat so speech starts fast."""
     content, t = "", time.time()
     calls = []
@@ -889,6 +906,11 @@ def _run_tool(conv: str, name: str, args: dict[str, Any], said: str = "") -> str
 def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") -> str:
     from ultron import owner_lock
 
+    if os.environ.get("ECHO_LITE") == "1":
+        from ultron.server import echo_settings
+        if name == "open_website" or name.startswith("browser_"):
+            if echo_settings.get()["mode"] != "hybrid":
+                return "Online browsing requires Hybrid mode."
     if _direct_ollama(_endpoint(BRAIN_MODEL)[0]):
         from ultron.server import pilot_mode
         allowed = _local_allowed_tools(said)
@@ -1519,6 +1541,17 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
 
 def _instant(conv: str, said: str) -> str | None:
     text = _FILLER.sub("", said.strip())
+    if os.environ.get("ECHO_LITE") == "1":
+        from ultron.server import echo_actions
+        text = re.sub(r"^\s*(?:hey\s+)?(?:echo|ultron)[ ,]+", "", text, flags=re.I)
+        try:
+            result = echo_actions.handle(conv, text, said, _run_tool)
+        except (OSError, ValueError, RuntimeError) as exc:
+            return f"The requested operation could not be completed ({type(exc).__name__})."
+        if result is not None:
+            if conv in _DRAFTS:
+                return _announce(_DRAFTS[conv])
+            return _FINAL.pop(conv, result)
     if _direct_ollama(_endpoint(BRAIN_MODEL)[0]) and re.fullmatch(r"(?:what can you do|what are your capabilities|who are you)", text, re.I):
         return "I'm Ultron, your desktop assistant. I can answer questions, open apps, set reminders, remember preferences, and help with local screen and desktop tasks when resources allow."
     if _direct_ollama(_endpoint(BRAIN_MODEL)[0]) and re.fullmatch(
@@ -1701,14 +1734,14 @@ def _prefetch(conv: str, said: str, recent: str = "") -> str | None:
     return None
 
 
-def reply_stream(conv: str, messages: list[dict[str, Any]]):
+def reply_stream(conv: str, messages: list[dict[str, Any]], check_echo: bool = True):
     """Answer the conversation, yielding text as it is generated."""
-    for item in reply_events(conv, messages):
+    for item in reply_events(conv, messages, check_echo=check_echo):
         if isinstance(item, str):
             yield item
 
 
-def reply_events(conv: str, messages: list[dict[str, Any]]):
+def reply_events(conv: str, messages: list[dict[str, Any]], check_echo: bool = True):
     """Like reply_stream, but also yields small status dicts for the HUD orb.
 
     Text comes as str. Status comes as dicts:
@@ -1728,7 +1761,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     )
     from ultron.server import assistant_tools
 
-    if assistant_tools.is_own_echo(last):  # the mic caught Ultron (either app)
+    if check_echo and assistant_tools.is_own_echo(last):  # the mic caught Ultron (either app)
         logger.info("Ignored Ultron's own voice: %s", last[:80])
         return
     draft = _DRAFTS.pop(conv, None)
@@ -2009,9 +2042,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     )
 
 
-def reply(conv: str, messages: list[dict[str, Any]]) -> tuple[str, bool]:
+def reply(conv: str, messages: list[dict[str, Any]], check_echo: bool = True) -> tuple[str, bool]:
     """Answer the conversation. Returns (text, draft_pending)."""
-    text = "".join(reply_stream(conv, messages)).strip()
+    text = "".join(reply_stream(conv, messages, check_echo=check_echo)).strip()
     return text, conv in _DRAFTS
 
 
@@ -2020,6 +2053,7 @@ def reply(conv: str, messages: list[dict[str, Any]]) -> tuple[str, bool]:
 
 class _ReplyRequest(BaseModel):
     conversation_id: str = "voice"
+    source: str = "typed"
     messages: list[dict[str, Any]]
     # The HUD asks for status frames (effort, tool use) mixed into the stream.
     events: bool = False
@@ -2098,7 +2132,7 @@ def ultron_apps(request: Request, day: str = "today") -> dict[str, Any]:
 @ultron_router.post("/v1/ultron/reply")
 def ultron_reply(req: _ReplyRequest, request: Request) -> dict[str, Any]:
     _check(request, json_body=True)
-    text, pending = reply(req.conversation_id, req.messages)
+    text, pending = reply(req.conversation_id, req.messages, check_echo=req.source == "voice")
     from ultron.server import assistant_tools
 
     assistant_tools.remember_said(text)
@@ -2141,7 +2175,7 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
                     yield event_frame({"type": "tool", "name": "look", "phase": "end"})
                 logger.info("Vision mode saw: %s", seen[:160])
                 messages = vision_mode.with_view(messages, seen)
-            for item in reply_events(req.conversation_id, messages):
+            for item in reply_events(req.conversation_id, messages, check_echo=req.source == "voice"):
                 if isinstance(item, str):
                     said += item
                     if re.search(r"[.!?।]\s*$", said):
@@ -2168,6 +2202,63 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
     )
 
 
+class _EchoSettingsRequest(BaseModel):
+    mode: str
+    browser: str
+    voice_id: str
+    online_voice: bool = True
+
+
+_ECHO_CONTROL = {"stop_at": 0.0, "quit_at": 0.0}
+
+
+@ultron_router.post("/v1/echo/stop")
+def echo_stop(request: Request):
+    _check(request, json_body=True)
+    _local_only(request)
+    _ECHO_CONTROL["stop_at"] = time.time()
+    return {"ok": True}
+
+
+@ultron_router.post("/v1/echo/quit")
+def echo_quit(request: Request):
+    _check(request, json_body=True)
+    _local_only(request)
+    _ECHO_CONTROL["quit_at"] = time.time()
+    return {"ok": True}
+
+
+@ultron_router.get("/v1/echo/settings")
+def echo_get_settings(request: Request):
+    _check(request)
+    _local_only(request)
+    from ultron.server import echo_settings
+    return echo_settings.status()
+
+
+@ultron_router.post("/v1/echo/settings")
+def echo_set_settings(req: _EchoSettingsRequest, request: Request):
+    _check(request, json_body=True)
+    _local_only(request)
+    from ultron.server import echo_settings
+    try:
+        echo_settings.update(**req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    return echo_settings.status()
+
+
+@ultron_router.post("/v1/echo/voice-preview")
+def echo_preview(request: Request):
+    _check(request)
+    _local_only(request)
+    from ultron.server import echo_settings
+    audio = echo_settings.online_speech("", preview=True)
+    if audio is None:
+        raise HTTPException(503, "Online voice unavailable. Check Hybrid mode and ElevenLabs configuration.")
+    return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+
+
 class _SpeakRequest(BaseModel):
     text: str = Field(max_length=1500)
 
@@ -2178,6 +2269,15 @@ def ultron_speak(req: _SpeakRequest, request: Request) -> Response:
     _check(request, json_body=True)
     from ultron import ultron_voice
 
+    if os.environ.get("ECHO_LITE") == "1":
+        from ultron.server import echo_settings
+        audio = echo_settings.online_speech(req.text)
+        if audio is None:
+            try:
+                audio = ultron_voice.sapi_wav(req.text)
+            except Exception:
+                raise HTTPException(503, "Windows speech unavailable; try the local browser voice.") from None
+        return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
     try:
         audio, sr = ultron_voice.synth(req.text)
     except Exception as exc:
@@ -2580,6 +2680,7 @@ def ultron_events(
         "hud_listening": _time.time() - assistant_tools._HUD_LISTENING["at"] < 8,
         "look": sentinel_mode.look(),
         "restart_at": _RESTART["at"],
+        **_ECHO_CONTROL,
         "voice_setup_at": _VOICE_SETUP["at"],
         "vision_at": _VISION["at"],
         "vision_on": _VISION["on"],

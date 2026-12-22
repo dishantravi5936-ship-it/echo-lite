@@ -37,6 +37,9 @@ _presence = {"state": "idle", "at": 0.0}
 
 
 def look() -> str:
+    import os
+    if os.environ.get("ECHO_LITE") == "1":
+        return "orb"
     try:
         return json.loads(_FILE.read_text())["look"]
     except Exception:

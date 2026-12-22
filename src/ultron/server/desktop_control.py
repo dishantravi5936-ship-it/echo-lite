@@ -358,8 +358,8 @@ def _window(app: str) -> Any:
     want = (app or "").lower().strip().removesuffix(".exe")
     if not want or want in {"active", "current", "this"}:
         return auto.ControlFromHandle(_front())
-    if want in {"edge", "microsoft edge"}:
-        want = _edge_or_stand_in()
+    if want == "microsoft edge":
+        want = "edge"
     hwnd = _find_hwnd(want, _APPS.get(want, want))
     return auto.ControlFromHandle(hwnd) if hwnd else None
 
@@ -371,7 +371,7 @@ def _ours(hwnd: int) -> bool:
     _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
     buf = ctypes.create_unicode_buffer(64)
     _user32.GetWindowTextW(hwnd, buf, 64)
-    return buf.value == "Ultron" or pid.value == _kernel32.GetCurrentProcessId()
+    return buf.value in {"Ultron", "ECHO"} or pid.value == _kernel32.GetCurrentProcessId()
 
 
 def _front() -> int:
@@ -506,7 +506,7 @@ def _find_hwnd(want: str, alias: str, min_rank: int = 1) -> int | None:
             except psutil.Error:
                 exes[pid.value] = ""
         exe = exes[pid.value]
-        if buf.value == "Ultron" or _automated(pid.value):
+        if buf.value in {"Ultron", "ECHO"} or _automated(pid.value):
             return True  # Ultron's own HUD window or its own browser, never "the user's Edge"
         # UWP apps (Calculator, Settings) live in an ApplicationFrameHost window
         # titled with the app's name, so the title match covers them.
@@ -890,6 +890,22 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
 
     with auto.UIAutomationInitializerInThread():
         app = str(args.get("app", "") or "")
+        import os
+        if os.environ.get("ECHO_LITE") == "1" and name in {"desktop_keys", "desktop_type", "desktop_click", "desktop_point"}:
+            target = _window(app)
+            if target is None:
+                return "No approved active window was found."
+            pid = w.DWORD()
+            _user32.GetWindowThreadProcessId(target.NativeWindowHandle, ctypes.byref(pid))
+            try:
+                executable = psutil.Process(pid.value).name().lower()
+            except psutil.Error:
+                return "The target application disappeared."
+            if executable in {"cmd.exe", "powershell.exe", "pwsh.exe", "windowsterminal.exe", "regedit.exe", "taskmgr.exe"}:
+                return "Shell and system administration windows are disabled."
+            key = str(args.get("keys", "")).strip().lower().replace(" ", "")
+            if name == "desktop_keys" and ("win+" in key or key in {"f12", "ctrl+shift+i", "ctrl+shift+j", "ctrl+shift+esc"}):
+                return "That system or developer shortcut is disabled."
         if name == "desktop_keys":
             combo = str(args.get("keys", "")).strip().lower().replace(" ", "")
             if _risky_combo(combo):
@@ -1014,7 +1030,9 @@ def execute(action: str, args: dict[str, Any]) -> str:
     with auto.UIAutomationInitializerInThread():
         win = _window(args.get("app", ""))
         if action == "keys":
-            if win is not None and not focus(win.NativeWindowHandle):
+            if win is None:
+                return "No matching active window; no key was pressed."
+            if not focus(win.NativeWindowHandle):
                 return f"Windows wouldn't let me focus {win.Name}."
             press(args["keys"])
             return f"Pressed {args['keys']}" + (
@@ -1033,7 +1051,8 @@ def execute(action: str, args: dict[str, Any]) -> str:
             # which took ~0.8 s a click.
             before = [] if GLIDE else [e.name for e in _snapshot(win)]
             dialogs = _dialogs(win)
-            focus(win.NativeWindowHandle)
+            if not focus(win.NativeWindowHandle):
+                return f"Windows wouldn't let me focus {win.Name}."
             click_at(
                 ctrl.x,
                 ctrl.y,

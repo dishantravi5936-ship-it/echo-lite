@@ -11,15 +11,12 @@ type Voice = { lines: string[]; enrolled: boolean } | null;
 
 // What Ultron can do, grouped, with something to say for each (matches its tools).
 const SKILLS: Array<[string, string, string]> = [
-  ['Everyday', 'Weather, web search, news, reminders, your Google Calendar, a morning brief', '“Ultron, remind me at 6 to call mom”'],
-  ['Mail', 'Reads your unread Gmail and drafts replies; nothing is sent until you say yes', '“Ultron, any new email?”'],
-  ['Your PC', 'Opens and closes apps and sites, finds and moves files, music and volume, brightness, lock, sleep, startup apps, clean temp files', '“Ultron, open Spotify and turn the volume up”'],
-  ['Screen and browser', 'Reads what is on your screen, drives a browser (open, click, type, read pages)', '“Ultron, what is on my screen?”'],
-  ['System', 'Live CPU, memory, graphics and app usage; a full system check scored in percent', '“Ultron, system check please”'],
-  ['Memory', 'Remembers facts you tell it, recalls or forgets them', '“Ultron, remember I live in Pune”'],
-  ['Itself', 'Runs its own regression tests, checks the health of your PC, and restarts itself', '“Ultron, run a self test”'],
-  ['Security', 'Bug-bounty recon on programs you are authorized for, with findings and a report', '“Ultron, start a bug bounty on example.com”'],
-  ['Your voice', 'Answers only your voice once it has learned it. Reset it any time in Settings', '“Ultron, learn my voice” · “forget my voice”'],
+  ['Local intelligence', 'Ask questions using Ollama, with lightweight direct commands even when memory is low.', 'Hey ECHO, what time is it?'],
+  ['Applications and documents', 'Open installed apps and create text documents in the approved demo workspace.', 'Hey ECHO, open Notepad.'],
+  ['Browser and media', 'In Hybrid mode, open Chrome or Edge, search YouTube and select a visible result.', 'Open YouTube in Chrome.'],
+  ['Screen', 'Inspect the active window and its visible accessibility controls. Webcam access is separate and optional.', 'What is on my screen?'],
+  ['Reminders and memory', 'Save a preference and set local reminders.', 'Remember that I prefer concise responses.'],
+  ['Online options', 'Explicit public Gemini questions and authorized ElevenLabs speech in Hybrid mode. Setup keys locally.', 'Ask Gemini: Explain photosynthesis.'],
 ];
 
 export function UltronTour({ start, onClose }: { start: number; onClose: () => void }) {
@@ -45,16 +42,16 @@ export function UltronTour({ start, onClose }: { start: number; onClose: () => v
         <small className="jv-tour-count">Step {step + 1} of {steps.length} · {steps[step]}</small>
         {step === 0 && (
           <>
-            <h2>I'm Ultron</h2>
-            <p>Your assistant on this PC. I answer questions, run your PC, read your mail, set reminders and check on your system, all by voice.</p>
-            <p>This quick setup shows you around and learns your voice, so I only take orders from you. It takes about a minute.</p>
+            <h2>I'm ECHO</h2>
+            <p>Your local desktop assistant. Ask questions, open applications, read the active window, write documents and set reminders.</p>
+            <p>This quick setup introduces ECHO and optional voice identification. You can skip it and start using the assistant immediately.</p>
           </>
         )}
         {step === 1 && (
           <>
             <h2>Talking to me</h2>
             <ul>
-              <li>Start with <b>“Ultron”</b>, then ask. For a minute after I answer, just keep talking.</li>
+              <li>Say <b>Hey ECHO</b>, then ask a question. The original <b>Ultron</b> wake word also works as a fallback.</li>
               <li>Press <kbd>Space</kbd>, click the orb, or toggle <b>Hands-free</b> to listen without pressing a button.</li>
               <li>Talk over me, or say <b>“stop”</b>, to cut me off.</li>
               <li>Prefer typing? Use the box at the bottom.</li>
@@ -80,9 +77,9 @@ export function UltronTour({ start, onClose }: { start: number; onClose: () => v
             <h2>Your screen</h2>
             <ul>
               <li><b>Left:</b> the transcript of what we said.</li>
-              <li><b>Right:</b> System (CPU, memory, graphics, brain speed), Now (what I'm doing) and Self test.</li>
+              <li><b>Right:</b> System status, memory, graphics and recent activity.</li>
               <li>Click a card's title to fold it away.</li>
-              <li><b>Top right:</b> everything I did, and Settings. Settings can reset your voice and replay this tour.</li>
+              <li><b>Top right:</b> Screen reads the active window. Webcam is separate. Settings controls mode, voice, browser and this tour.</li>
             </ul>
           </>
         )}
@@ -91,11 +88,7 @@ export function UltronTour({ start, onClose }: { start: number; onClose: () => v
           <>
             <h2>You're set</h2>
             <p>Try saying:</p>
-            <ul>
-              <li>“Ultron, what's the weather?”</li>
-              <li>“Ultron, system check please.”</li>
-              <li>“Ultron, remind me in ten minutes to stretch.”</li>
-            </ul>
+            <ul><li>Hey ECHO, what time is it?</li><li>Open Notepad.</li><li>What can you do?</li></ul>
             <p>Press <kbd>Space</kbd> or turn on <b>Hands-free</b> below the orb to start listening.</p>
           </>
         )}

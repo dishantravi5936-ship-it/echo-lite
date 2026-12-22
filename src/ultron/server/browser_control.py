@@ -27,8 +27,43 @@ from ultron.core.paths import get_config_dir
 PROFILE_DIR = get_config_dir() / "ultron-edge-profile"
 
 
-def _browser_binary() -> dict[str, str]:
+def installed_browser(name: str) -> Path | None:
+    """Find the explicitly selected installed browser, including Windows App Paths."""
+    name = name.lower()
+    executables = {"chrome": ("chrome.exe", "Google/Chrome/Application/chrome.exe"),
+                   "edge": ("msedge.exe", "Microsoft/Edge/Application/msedge.exe")}
+    if name not in executables:
+        return None
+    exe, relative = executables[name]
+    import shutil
+    if found := shutil.which(exe):
+        return Path(found)
+    if os.name == "nt":
+        import winreg
+        for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for view in (0, winreg.KEY_WOW64_64KEY, winreg.KEY_WOW64_32KEY):
+                try:
+                    with winreg.OpenKey(hive, r"Software\Microsoft\Windows\CurrentVersion\App Paths" + "\\" + exe, 0, winreg.KEY_READ | view) as key:
+                        candidate = Path(winreg.QueryValue(key, None).strip('"'))
+                        if candidate.is_file():
+                            return candidate
+                except OSError:
+                    pass
+    for key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        if root := os.environ.get(key):
+            candidate = Path(root, relative)
+            if candidate.is_file():
+                return candidate
+    return None
+
+
+def _browser_binary(name: str | None = None) -> dict[str, str]:
     """Edge if installed, else Brave (same engine). Ultron keeps its own profile."""
+    if name:
+        exe = installed_browser(name)
+        if exe is None:
+            raise RuntimeError(f"{name.title()} is not installed; choose another browser.")
+        return {"executable_path": str(exe)}
     roots = [
         root
         for key in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA")
@@ -159,7 +194,7 @@ class _Worker:
             raise value
         return value
 
-    def _page(self, devtools: bool = False) -> Any:
+    def _page(self, devtools: bool = False, browser: str | None = None) -> Any:
         from playwright.sync_api import sync_playwright
 
         alive = False
@@ -168,7 +203,8 @@ class _Worker:
                 alive = bool(self._ctx.pages) or self._ctx.new_page() is not None
             except Exception:
                 alive = False
-        if not alive or (devtools and not self._devtools):
+        selected = browser or getattr(self, "_selected_browser", None)
+        if not alive or (devtools and not self._devtools) or selected != getattr(self, "_selected_browser", None):
             if self._ctx is not None:
                 try:
                     self._ctx.close()
@@ -176,10 +212,11 @@ class _Worker:
                     pass
             if not hasattr(self, "_pw"):
                 self._pw = sync_playwright().start()
-            PROFILE_DIR.mkdir(parents=True, exist_ok=True)
+            profile = get_config_dir() / f"echo-{selected}-profile" if selected else PROFILE_DIR
+            profile.mkdir(parents=True, exist_ok=True)
             self._ctx = self._pw.chromium.launch_persistent_context(
-                str(PROFILE_DIR),
-                **_browser_binary(),
+                str(profile),
+                **_browser_binary(selected),
                 headless=False,
                 no_viewport=True,
                 # Keep Edge's sandbox ON (Playwright disables it by default):
@@ -191,6 +228,7 @@ class _Worker:
                 + (["--auto-open-devtools-for-tabs"] if devtools else []),
             )
             self._devtools = devtools
+            self._selected_browser = selected
             # One clean tab: drop tabs restored from the last session so Ultron
             # never acts on a tab the user can't see.
             for extra in self._ctx.pages[1:]:

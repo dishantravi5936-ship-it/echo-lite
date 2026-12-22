@@ -34,15 +34,15 @@ export default defineConfig({
     VitePWA({
       registerType: 'autoUpdate',
       manifest: {
-        name: 'Ultron',
-        short_name: 'Ultron',
+        name: 'ECHO Lite',
+        short_name: 'ECHO',
         description: 'On-device AI assistant',
         theme_color: '#161618',
         background_color: '#161618',
         display: 'standalone',
         icons: [
-          { src: 'pwa-192x192.png', sizes: '192x192', type: 'image/png' },
-          { src: 'pwa-512x512.png', sizes: '512x512', type: 'image/png' },
+          { src: 'echo-icon-192.png', sizes: '192x192', type: 'image/png' },
+          { src: 'echo-icon-512.png', sizes: '512x512', type: 'image/png' },
         ],
       },
       workbox: {

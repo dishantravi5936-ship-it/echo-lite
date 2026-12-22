@@ -41,6 +41,8 @@ from ultron import voice_id
 from ultron.core.paths import get_config_dir
 
 ROOT = Path(__file__).resolve().parents[2]
+ECHO_LITE = os.environ.get("ECHO_LITE") == "1"
+APP_NAME = "ECHO" if ECHO_LITE else "Ultron"
 HOME_DIR = get_config_dir()
 KEYS = HOME_DIR / "cloud-keys.env"
 SETTINGS = HOME_DIR / "desktop.json"
@@ -71,9 +73,11 @@ _STOP = re.compile(
 )
 # ponytail: speech-to-text spellings of "Ultron"; add more here if it misses you.
 _ULTRON = r"(ultron|ultrons|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultrón)"
-_WAKE_PREFIX = re.compile(r"^\W*(hey|hi|he|okay|ok)?\W*" + _ULTRON + r"\b\W*", re.I)
+# The same local tiny Whisper detector recognizes the new phrase and the original fallback.
+_WAKE_ALIAS = r"(?:hey\s+echo|hi\s+echo|okay\s+echo)" if ECHO_LITE else r"(?!)"
+_WAKE_PREFIX = re.compile(r"^\W*(?:" + _WAKE_ALIAS + r"|(?:hey|hi|he|okay|ok)?\W*" + _ULTRON + r")\b\W*", re.I)
 _WAKE_ANY = re.compile(
-    r"\b" + _ULTRON + r"\b", re.I
+    r"\b(?:" + _WAKE_ALIAS + "|" + _ULTRON + r")\b", re.I
 )  # detection: "Ultron" anywhere in the burst
 _STT_HINTS = "Ultron, bug bounty, recon, scope, findings, Telegram, Gmail, calendar, reminder, YouTube, Chrome."
 _VIRTUAL = re.compile(
@@ -114,7 +118,8 @@ def load_env() -> None:
             if line and not line.startswith("#") and "=" in line:
                 k, v = line.split("=", 1)
                 if v.strip():
-                    os.environ[k.strip()] = v.strip()
+                    if not ECHO_LITE or k.strip() in {"GEMINI_API_KEY", "ELEVENLABS_API_KEY", "ELEVENLABS_VOICE_ID"}:
+                        os.environ[k.strip()] = v.strip()
     except OSError:
         log.warning("No key file at %s", KEYS)
 
@@ -135,6 +140,8 @@ _CHILDREN: list[subprocess.Popen] = []
 
 def _is_ultron(port: int) -> bool:
     try:
+        if ECHO_LITE:
+            return "local_model" in httpx.get(f"http://127.0.0.1:{port}/v1/echo/settings", timeout=2).json()
         return (
             "available"
             in httpx.get(f"http://127.0.0.1:{port}/v1/speech/health", timeout=2).json()
@@ -146,7 +153,7 @@ def _is_ultron(port: int) -> bool:
 def _is_hud(port: int) -> bool:
     try:
         return (
-            "<title>Ultron</title>"
+            f"<title>{APP_NAME}</title>"
             in httpx.get(f"http://localhost:{port}/", timeout=2).text
         )
     except httpx.HTTPError:
@@ -179,7 +186,7 @@ def _stt_language() -> str:
     return os.environ.get("ULTRON_STT_LANGUAGE", "").strip().lower() or "en"
 
 
-def ensure_services() -> None:
+def ensure_services() -> bool:
     """Start OmniRoute and the Ultron server (hidden) unless already running."""
     global API, HUD, HUD_PORT
     out = open(HOME_DIR / "desktop-services.log", "ab")  # noqa: SIM115 -- lives as long as the children
@@ -197,7 +204,10 @@ def ensure_services() -> None:
         )
     port = _api_port()
     API = f"http://127.0.0.1:{port}"
-    HUD_PORT = _pick_port(5173, _is_hud, "ULTRON_HUD_PORT")
+    static_hud = ECHO_LITE and os.environ.get("ULTRON_STATIC_HUD") == "1"
+    HUD_PORT = port if static_hud else _pick_port(5173, _is_hud, "ULTRON_HUD_PORT")
+    if static_hud:
+        os.environ["ULTRON_HUD_PORT"] = str(port)
     HUD = f"http://localhost:{HUD_PORT}/ultron"
     if (port, HUD_PORT) != (8000, 5173):
         log.info(
@@ -222,7 +232,7 @@ def ensure_services() -> None:
                 creationflags=NOWIN,
             )
         )
-    if not _is_hud(HUD_PORT):
+    if not static_hud and not _is_hud(HUD_PORT):
         log.info("Starting Ultron HUD")
         _CHILDREN.append(
             subprocess.Popen(
@@ -244,11 +254,14 @@ def ensure_services() -> None:
                 creationflags=NOWIN,
             )
         )
-    for _ in range(180):
-        if (not _uses_local_omniroute() or _port_open(20128)) and _port_open(port):
-            return
+    for _ in range(90):
+        if (not _uses_local_omniroute() or _port_open(20128)) and _is_ultron(port) and _is_hud(HUD_PORT):
+            return True
+        if any(child.poll() not in (None, 0) for child in _CHILDREN):
+            break
         time.sleep(1)
-    log.warning("Services did not come up in time")
+    log.error("Desktop startup failed. Inspect desktop-services.log in %s", HOME_DIR)
+    return False
 
 
 def stop_server() -> None:
@@ -274,13 +287,29 @@ def stop_server() -> None:
 def stop_services() -> None:
     import psutil
 
+    owned = []
     for p in _CHILDREN:
         try:
-            for c in psutil.Process(p.pid).children(recursive=True):
-                c.terminate()
-            p.terminate()
+            root = psutil.Process(p.pid)
+            for child in root.children(recursive=True):
+                try:
+                    name = child.name().lower()
+                    command = " ".join(child.cmdline()).lower()
+                    if name in {"python.exe", "pythonw.exe", "node.exe", "esbuild.exe", "cmd.exe", "conhost.exe"} or (
+                        name in {"chrome.exe", "msedge.exe"} and ("echo-chrome-profile" in command or "echo-edge-profile" in command or "ultron-edge-profile" in command or "--remote-debugging-pipe" in command)
+                    ):
+                        owned.append(child)
+                except psutil.Error:
+                    pass
+            owned.append(root)
         except psutil.Error:
             pass
+    for process in reversed(owned):
+        try:
+            process.terminate()
+        except psutil.Error:
+            pass
+    psutil.wait_procs(owned, timeout=5)
 
 
 def set_autostart(on: bool) -> None:
@@ -358,12 +387,14 @@ class Mouth:
         self.ready: queue.Queue[tuple[int, str, object]] = queue.Queue()
         self.gen = 0
         self.busy = False
+        self.synth_busy = False
         self.last_spoke = 0.0
         self.said: collections.deque = collections.deque(maxlen=8)  # (time, sentence)
         self._sapi = None
         from ultron import ultron_voice
 
-        ultron_voice.warm()  # so the first reply isn't held up by scipy's import
+        if not ECHO_LITE:
+            ultron_voice.warm()  # so the first reply isn't held up by scipy's import
         threading.Thread(target=self._synth, daemon=True, name="ultron-voice").start()
         threading.Thread(target=self._loop, daemon=True, name="ultron-mouth").start()
 
@@ -388,7 +419,7 @@ class Mouth:
 
     @property
     def speaking(self) -> bool:
-        return self.busy or not self.q.empty() or not self.ready.empty()
+        return self.busy or self.synth_busy or not self.q.empty() or not self.ready.empty()
 
     def _edge(self, text: str) -> np.ndarray | None:
         from ultron import ultron_voice
@@ -403,6 +434,8 @@ class Mouth:
         self._sapi.Speak(text, 1)  # async
         while gen == self.gen and not self._sapi.WaitUntilDone(100):
             pass
+        if gen != self.gen:
+            self._sapi.Speak("", 3)
 
     def _synth(self) -> None:
         while True:
@@ -410,7 +443,21 @@ class Mouth:
             if gen != self.gen:
                 continue
             audio = None
-            if not self.s["private_voice"] and os.environ.get("ULTRON_PRIVATE_VOICE") != "1":
+            if ECHO_LITE:
+                from ultron.server import echo_settings
+                if echo_settings.get()["mode"] == "hybrid":
+                    self.synth_busy = True
+                    try:
+                        import io
+                        import soundfile as sf
+                        response = httpx.post(f"{API}/v1/ultron/speak", json={"text": text[:1500]}, timeout=25)
+                        if response.is_success:
+                            audio = sf.read(io.BytesIO(response.content), dtype="float32")
+                    except Exception:
+                        pass
+                    finally:
+                        self.synth_busy = False
+            elif not self.s["private_voice"] and os.environ.get("ULTRON_PRIVATE_VOICE") != "1":
                 try:
                     audio = self._edge(text)
                 except Exception as exc:
@@ -450,6 +497,8 @@ class Mouth:
 
 
 def _persona(text: str) -> str:
+    if ECHO_LITE:
+        return text
     from ultron.engine.openai_compat_engines import OmniRouteEngine
 
     text = OmniRouteEngine._persona(text)
@@ -466,7 +515,7 @@ def _persona(text: str) -> str:
 
 class Brain:
     SYSTEM = (
-        "You are Ultron, the user's personal AI assistant, created by your creator. Address the user as 'sir'. "
+        f"You are {APP_NAME}, the user's personal AI assistant. Speak professionally and accurately. "
         "Your manner is calm, confident, precise and a little dramatic, but always loyal and helpful to the user. "
         "You are speaking out loud: answer in one to three short sentences, no lists or markdown."
     )
@@ -486,10 +535,10 @@ class Brain:
         self.history.append({"role": "user", "content": text})
         messages = [
             {"role": "system", "content": self.system_prompt()},
-            {"role": "user", "content": "Who are you, and are you made by NVIDIA?"},
+            {"role": "user", "content": "Who are you?"},
             {
                 "role": "assistant",
-                "content": "I am Ultron, sir, an Artificial Intelligence created by your creator.",
+                "content": f"I am {APP_NAME}, your personal desktop assistant.",
             },
             *self.history[-12:],
         ]
@@ -500,7 +549,7 @@ class Brain:
                 "POST",
                 f"{API}/v1/ultron/reply/stream",
                 timeout=180,
-                json={"conversation_id": "desktop", "messages": messages},
+                json={"conversation_id": "desktop", "messages": messages, "source": "voice"},
             ) as r:
                 r.raise_for_status()
                 for delta in r.iter_text():
@@ -577,6 +626,11 @@ class Ears:
         # No ready-made offline "Ultron" detector exists, so a tiny Whisper model checks the
         # first moment of every burst of speech (~0.3 s on an idle CPU), then base.en hears the rest.
         wake = WhisperModel("tiny.en", device="cpu", compute_type="int8", cpu_threads=2)
+        if ECHO_LITE:
+            # The HUD and companion share the server's lazy-loaded English Whisper model.
+            # Keep only the lightweight wake detector resident in the desktop process.
+            self._wake_model = wake
+            return wake, None
         stt = WhisperModel(
             os.environ.get("ULTRON_DESKTOP_STT", "base.en"),
             device="cpu",
@@ -591,11 +645,12 @@ class Ears:
             audio,
             language="en",
             beam_size=1,
-            hotwords="Ultron",
+            hotwords="Hey ECHO, Ultron" if ECHO_LITE else "Ultron",
             without_timestamps=True,
         )
         heard = " ".join(seg.text for seg in segs)
-        log.info("Burst: %r", heard.strip()[:80])
+        if not ECHO_LITE:
+            log.info("Burst: %r", heard.strip()[:80])
         return heard
 
     def run(self) -> None:
@@ -603,7 +658,8 @@ class Ears:
 
         wake, stt = self._models()
         log.info("Ears ready")
-        voice_id.ensure_model()  # first start: fetch it now, for the voice setup
+        if not ECHO_LITE or voice_id.MODEL.exists():
+            voice_id.ensure_model()  # reuse the cached owner-voice model
         while True:
             self.restart.clear()
             dev = pick_mic(self.app.s["mic"])
@@ -730,17 +786,29 @@ class Ears:
         self.app.set_state("thinking")
         # beam 5 + the words Ultron hears most: as fast as greedy here, fewer mishearings
         # ("bug boundary"). For more accuracy set ULTRON_DESKTOP_STT=small (about 4x slower on CPU).
-        segs, _ = stt.transcribe(
-            audio,
-            language=_stt_language(),
-            beam_size=5,
-            vad_filter=True,
-            initial_prompt=_STT_HINTS,
-            hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None,
-        )
-        text = " ".join(seg.text for seg in segs).strip()
+        text = ""
+        if ECHO_LITE and stt is None:
+            # Local, in-memory WAV sent only to our installed CPU Whisper backend.
+            import io
+            import soundfile as sf
+            try:
+                samples = io.BytesIO()
+                sf.write(samples, audio, SR, format="WAV", subtype="PCM_16")
+                response = httpx.post(f"{API}/v1/speech/transcribe", files={"file": ("utterance.wav", samples.getvalue(), "audio/wav")}, data={"language": "en"}, timeout=30)
+                response.raise_for_status()
+                text = response.json().get("text", "").strip()
+            except Exception:
+                log.warning("Shared local speech transcription unavailable; trying the wake model")
+                stt = self._wake_model
+        if stt is not None:
+            segs, _ = stt.transcribe(audio, language=_stt_language(), beam_size=5, vad_filter=True,
+                initial_prompt=_STT_HINTS, hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None)
+            text = " ".join(seg.text for seg in segs).strip()
         text = _WAKE_PREFIX.sub("", text).strip()
-        log.info("Heard: %s", text[:200])
+        if ECHO_LITE:
+            log.info("Transcribed local utterance (%d characters)", len(text))
+        else:
+            log.info("Heard: %s", text[:200])
         if not text or _HALLUCINATION.match(text):
             if wake_word:
                 self.app.mouth.say("Yes, sir?")
@@ -789,7 +857,7 @@ def _hud_window() -> int:
         title, cls = ctypes.create_unicode_buffer(64), ctypes.create_unicode_buffer(64)
         user32.GetWindowTextW(hwnd, title, 64)
         user32.GetClassNameW(hwnd, cls, 64)
-        if title.value == "Ultron" and cls.value == "Chrome_WidgetWin_1":
+        if title.value == APP_NAME and cls.value == "Chrome_WidgetWin_1":
             found.append(hwnd)
         return True
 
@@ -889,6 +957,9 @@ def orb_frames(state: str, size: int):
                     "RGBA",
                     (*ImageOps.grayscale(f).convert("RGB").split(), f.getchannel("A")),
                 )
+            if ECHO_LITE and state not in ("starting", "paused", "error"):
+                rgb = ImageOps.colorize(ImageOps.grayscale(f), "#020615", "#62d9ff", mid="#3558cb")
+                f = Image.merge("RGBA", (*rgb.split(), f.getchannel("A")))
             frames.append(f)
     return frames
 
@@ -951,10 +1022,10 @@ class Widget:
         font = widget_label_font(self.SIZE)
         ty = self.SIZE + self.LABEL_H // 2
         self.canvas.create_text(
-            self.SIZE // 2 + 1, ty + 1, text="ULTRON", fill="#1a0202", font=font
+            self.SIZE // 2 + 1, ty + 1, text=APP_NAME.upper(), fill="#02081a", font=font
         )
         self.canvas.create_text(
-            self.SIZE // 2, ty, text="ULTRON", fill="#ff3b2e", font=font
+            self.SIZE // 2, ty, text=APP_NAME.upper(), fill="#49baff" if ECHO_LITE else "#ff3b2e", font=font
         )
         sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
         x, y = app.s.get("widget_pos") or (sw - self.SIZE - 24, sh - self.SIZE - 90)
@@ -990,7 +1061,8 @@ class Widget:
         threading.Thread(target=render, daemon=True, name="ultron-orb").start()
         self._pill_init(tk, sw)
         self.menu = tk.Menu(self.win, tearoff=0)
-        self.menu.add_command(label="Open Ultron", command=open_hud)
+        self.menu.add_command(label=f"Open {APP_NAME}", command=open_hud)
+        self.menu.add_command(label="Stop speech", command=app.mouth.stop)
         self.menu.add_command(label="Hide this widget", command=app.toggle_widget)
         for ev, fn in (
             ("<ButtonPress-1>", self._down),
@@ -1140,6 +1212,11 @@ class UltronApp:
     def _image(self, rgb):
         from PIL import Image, ImageDraw
 
+        if ECHO_LITE:
+            symbol = ROOT / "frontend" / "public" / "echo-symbol.png"
+            if symbol.exists():
+                with Image.open(symbol) as logo:
+                    return logo.convert("RGBA").resize((64, 64), Image.LANCZOS)
         img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
         d = ImageDraw.Draw(img)
         d.ellipse((4, 4, 60, 60), outline=rgb + (255,), width=6)
@@ -1152,16 +1229,24 @@ class UltronApp:
         self.state = state
         report_state(state)
         self.icon.icon = self._image(self.COLORS[state])
-        self.icon.title = self.TIPS[state]
+        self.icon.title = self.TIPS[state].replace("Ultron:", f"{APP_NAME}:")
 
     def _events(self) -> None:
         """Speak reminders / morning brief and pause while the HUD listens."""
         vision = False
+        stopped_at = self.started
         while True:
             try:
                 d = httpx.get(
                     f"{API}/v1/ultron/events", params={"client": "desktop"}, timeout=5
                 ).json()
+                if d.get("quit_at", 0) > self.started:
+                    self.quit(self.icon, None)
+                    return
+                if d.get("stop_at", 0) > stopped_at:
+                    stopped_at = d["stop_at"]
+                    self.mouth.stop()
+                    self.conversing = False
                 self.hud_listening = bool(d.get("hud_listening"))
                 vision = bool(d.get("vision_on"))
                 float_hud(vision and bool(d.get("vision_mini")))
@@ -1179,7 +1264,7 @@ class UltronApp:
                     ):  # don't read out stale reminders
                         self.mouth.say(_persona(ev["text"]))
                         if self.icon is not None:
-                            self.icon.notify(ev["text"][:250], "Ultron")
+                            self.icon.notify(ev["text"][:250], APP_NAME)
             except Exception:
                 pass
             # the float and Pilot's pill follow quickly
@@ -1236,14 +1321,14 @@ class UltronApp:
             for n in list_mics()
         ]
         return pystray.Menu(
-            Item("Open Ultron", lambda *_: open_hud(), default=True),
+            Item(f"Open {APP_NAME}", lambda *_: open_hud(), default=True),
             Item(
                 "Floating widget",
                 lambda *_: self.toggle_widget(),
                 checked=lambda _i: self.s.get("widget", True),
             ),
             Item(
-                'Listening ("Ultron")',
+                'Listening ("Hey ECHO" / "Ultron")' if ECHO_LITE else 'Listening ("Ultron")',
                 self._toggle("listening"),
                 checked=lambda _i: self.s["listening"],
             ),
@@ -1264,13 +1349,8 @@ class UltronApp:
                 checked=lambda _i: bool(self.pilot),
             ),
             pystray.Menu.SEPARATOR,
-            Item(
-                "Support Ultron",
-                lambda *_: webbrowser.open(
-                    "https://github.com/codeWithNitish01/OpenUltron#support-ultron"
-                ),
-            ),
-            Item("Quit Ultron", self.quit),
+            Item("Stop speech", lambda *_: self.mouth.stop()),
+            Item(f"Quit {APP_NAME}", self.quit),
         )
 
     def toggle_widget(self) -> None:
@@ -1279,18 +1359,30 @@ class UltronApp:
 
     def quit(self, icon, _item) -> None:
         self.mouth.stop()
+        if hwnd := _hud_window():
+            ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)
         stop_services()
         self.done = True
-        icon.stop()
+        if ECHO_LITE:
+            # PortAudio/COM worker threads are deliberately daemon threads. Windows
+            # can crash during interpreter teardown while they remain active; exit
+            # only after the owned services and HUD have been closed.
+            os._exit(0)
+        if icon is not None:
+            icon.stop()
 
     def _boot(self) -> None:
         self.set_state("starting")
-        ensure_services()
+        if not ensure_services():
+            self.set_state("error")
+            if self.icon is not None:
+                self.icon.notify("Startup failed. See desktop-services.log in the runtime directory.", APP_NAME)
+            return
         # Online as soon as the brain answers; the voice models keep loading in the background.
         self.set_state("idle")
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
         threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
-        self.mouth.say("Ultron online.")
+        self.mouth.say(f"{APP_NAME} online.")
 
     def run(self) -> None:
         import pystray
@@ -1298,7 +1390,7 @@ class UltronApp:
         self.icon = pystray.Icon(
             "ultron",
             self._image(self.COLORS["starting"]),
-            "Ultron: starting up",
+            f"{APP_NAME}: starting up",
             self.menu(),
         )
         threading.Thread(target=self._boot, daemon=True, name="ultron-boot").start()
