@@ -213,7 +213,9 @@ def ensure_services() -> None:
         _CHILDREN.append(
             subprocess.Popen(
                 [str(ROOT / ".venv" / "Scripts" / "python.exe"), "-m", "ultron.cli"]
-                + ["serve", "--port", str(port)],
+                + ["serve", "--port", str(port)]
+                + (["--engine", os.environ["ULTRON_SERVE_ENGINE"]] if os.environ.get("ULTRON_SERVE_ENGINE") else [])
+                + (["--model", os.environ["ULTRON_SERVE_MODEL"]] if os.environ.get("ULTRON_SERVE_MODEL") else []),
                 cwd=ROOT,
                 stdout=out,
                 stderr=out,
@@ -408,7 +410,7 @@ class Mouth:
             if gen != self.gen:
                 continue
             audio = None
-            if not self.s["private_voice"]:
+            if not self.s["private_voice"] and os.environ.get("ULTRON_PRIVATE_VOICE") != "1":
                 try:
                     audio = self._edge(text)
                 except Exception as exc:
@@ -579,6 +581,7 @@ class Ears:
             os.environ.get("ULTRON_DESKTOP_STT", "base.en"),
             device="cpu",
             compute_type="int8",
+            cpu_threads=int(os.environ.get("ULTRON_STT_CPU_THREADS", "0")),
         )
         return wake, stt
 

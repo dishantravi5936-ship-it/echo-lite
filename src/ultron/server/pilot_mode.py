@@ -219,6 +219,9 @@ def _stream(messages: list[dict[str, Any]]):  # -> Iterator[str]
         "stream": True,
     }
     tries = [body]
+    if b._direct_ollama(url):
+        yield from b._local_stream(messages, [])
+        return
     if not headers:  # OmniRoute: Pilot's own model first, the brain's if that fails
         body["reasoning_effort"] = "none"
         tries.insert(0, {**body, "model": MODEL})

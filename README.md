@@ -1,3 +1,21 @@
+# ECHO Lite development checkout
+
+This fork is qualifying the original OpenUltron desktop application on the Windows mini-project laptop before any branding changes. The original HUD, companion, wake phrase and voice pipeline are retained.
+
+**Launch from `D:\echo-lite`:**
+
+```cmd
+"Start Ultron.cmd"
+```
+
+Prerequisites are the isolated Python 3.12 environment and the checked-in frontend lockfile dependencies, plus an already running local Ollama service containing `qwen3.5:4b`. For a fresh environment, use the upstream [voice-assistant setup guide](docs/getting-started/voice-assistant.md) and reuse the installed model. The launcher isolates runtime state in `D:\echo-lite-config`, selects the existing model, uses local speech and skips OmniRoute. On a low-memory machine it may defer model inference while deterministic commands remain available.
+
+[Acceptance results](docs/ACCEPTANCE_RESULTS.md) | [Resource measurements](docs/RESOURCE_BENCHMARKS.md) | [Architecture](learning/ARCHITECTURE.md) | [Third-party notices](THIRD_PARTY_NOTICES.md)
+
+The upstream project documentation and attribution follow below.
+
+---
+
 <div align="center">
 
 <img src="assets/ultron-banner.png" alt="Open Ultron: the glowing red neural orb next to the word ULTRON" width="820">

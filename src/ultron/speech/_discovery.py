@@ -32,9 +32,9 @@ def _create_backend(
 
         if key == "faster-whisper":
             return backend_cls(
-                model_size=config.speech.model,
-                device=config.speech.device,
-                compute_type=config.speech.compute_type,
+                model_size=os.environ.get("ULTRON_STT_MODEL", config.speech.model),
+                device=os.environ.get("ULTRON_STT_DEVICE", config.speech.device),
+                compute_type=os.environ.get("ULTRON_STT_COMPUTE_TYPE", config.speech.compute_type),
             )
         elif key == "openai":
             api_key = os.environ.get("OPENAI_API_KEY", "")
@@ -61,7 +61,7 @@ def get_speech_backend(config: "UltronConfig") -> Optional["SpeechBackend"]:
     # Trigger registration of built-in backends
     import ultron.speech  # noqa: F401
 
-    backend_key = config.speech.backend
+    backend_key = os.environ.get("ULTRON_STT_BACKEND", config.speech.backend)
 
     if backend_key != "auto":
         backend = _create_backend(backend_key, config)

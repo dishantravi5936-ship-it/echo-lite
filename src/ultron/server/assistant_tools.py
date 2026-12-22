@@ -377,9 +377,8 @@ def _warm_vision() -> None:
 
 def start() -> None:
     threading.Thread(target=_scheduler, name="ultron-scheduler", daemon=True).start()
-    threading.Thread(
-        target=_warm_vision, name="ultron-warm-vision", daemon=True
-    ).start()
+    if os.environ.get("ULTRON_WARM_VISION", "1") != "0":
+        threading.Thread(target=_warm_vision, name="ultron-warm-vision", daemon=True).start()
 
 
 # -- calendar ---------------------------------------------------------------------
@@ -439,6 +438,9 @@ def calendar_events(day: str | None = "today", days: int = 1) -> list[dict[str, 
 
 
 def read_screen(question: str) -> str:
+    from ultron.server import ultron_brain
+    if low_memory := ultron_brain._local_memory_message():
+        return low_memory
     from PIL import ImageGrab
 
     img = ImageGrab.grab()
@@ -455,7 +457,7 @@ def read_screen(question: str) -> str:
             "think": False,
             "keep_alive": VISION_KEEP,
             "options": {
-                "num_ctx": 8192,
+                "num_ctx": int(os.environ.get("ULTRON_NUM_CTX", "8192")),
                 "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
             },
             "messages": [

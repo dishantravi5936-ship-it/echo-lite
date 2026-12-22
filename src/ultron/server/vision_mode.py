@@ -82,8 +82,11 @@ def look(
 
     b64 = jpeg_b64(image)
     text = prompt or PROMPT.format(q=question.strip()[:400] or "What do you see?")
-    keys = _load_keys()
-    for base, key_name, model in sorted(CLOUD, key=lambda c: prefer not in c[2]):
+    from ultron.server import ultron_brain
+    direct_local = ultron_brain._direct_ollama(ultron_brain._endpoint(ultron_brain.BRAIN_MODEL)[0])
+    keys = {} if direct_local else _load_keys()
+    providers = [] if direct_local else CLOUD
+    for base, key_name, model in sorted(providers, key=lambda c: prefer not in c[2]):
         key = keys.get(key_name) or os.environ.get(key_name)
         if not key or time.time() - _DOWN.get(model, 0) < DOWN_FOR:
             continue
@@ -121,6 +124,8 @@ def look(
             logger.warning("Vision %s failed: %s", model, type(exc).__name__)
     if not local:
         return ""
+    if direct_local and (low_memory := ultron_brain._local_memory_message()):
+        return low_memory
     from ultron.server.assistant_tools import LOCAL_URL, VISION_KEEP, VISION_MODEL
 
     r = httpx.post(

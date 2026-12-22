@@ -91,6 +91,8 @@ class FasterWhisperBackend(SpeechBackend):
                 self._model_size,
                 device=self._device,
                 compute_type=compute_type,
+                **({"cpu_threads": int(os.environ["ULTRON_STT_CPU_THREADS"])}
+                   if os.environ.get("ULTRON_STT_CPU_THREADS") else {}),
             )
         self._last_error = None
         return self._model

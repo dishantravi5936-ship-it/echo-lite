@@ -96,6 +96,8 @@ const DEFAULTS: Settings = {
 };
 
 const LOCAL_MODEL = 'qwen3.5:2b';
+const DIRECT_LOCAL = import.meta.env.VITE_ULTRON_DIRECT_LOCAL === '1';
+const CONFIGURED_LOCAL_MODEL = import.meta.env.VITE_ULTRON_LOCAL_MODEL || LOCAL_MODEL;
 const ONSET_MS = 120;
 const MAX_UTTERANCE_MS = 20000;
 const IDLE_RECORDER_RESET_MS = 12000;
@@ -130,9 +132,9 @@ function loadSettings(): Settings {
     if (saved.ultron !== 2) Object.assign(saved, { ultron: 2, engine: 'ultron', accent: 'ultron' });
     // An older build saved the humanoid as an orb style; it is a separate look now.
     if (saved.orb !== 'neural' && saved.orb !== 'classic') delete saved.orb;
-    return { ...DEFAULTS, ...saved };
+    return { ...DEFAULTS, ...saved, ...(DIRECT_LOCAL ? { ears: 'whisper', engine: 'browser', model: 'ultron-free' } : {}) };
   } catch {
-    return DEFAULTS;
+    return DIRECT_LOCAL ? { ...DEFAULTS, ears: 'whisper', engine: 'browser', model: 'ultron-free' } : DEFAULTS;
   }
 }
 
@@ -230,7 +232,7 @@ async function ultronSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
 }
 
 function pickBrowserVoice(name: string): SpeechSynthesisVoice | undefined {
-  const voices = speechSynthesis.getVoices();
+  const voices = speechSynthesis.getVoices().filter((v) => !DIRECT_LOCAL || v.localService);
   if (name) return voices.find((v) => v.name === name);
   // Edge ships natural neural voices; prefer a British male, then any en-GB.
   return (
@@ -782,6 +784,7 @@ export function UltronPage() {
         if (onPhone()) return void speakNative(text, hindi ? 'hi-IN' : s.lang).catch(() => undefined).then(resolve);
         const u = new SpeechSynthesisUtterance(text);
         const v = hindi ? speechSynthesis.getVoices().find((x) => x.lang === 'hi-IN') : pickBrowserVoice(s.browserVoice);
+        if (DIRECT_LOCAL && !v) return resolve();
         if (v) u.voice = v;
         if (hindi) u.lang = 'hi-IN';
         u.rate = s.rate;
@@ -848,7 +851,7 @@ export function UltronPage() {
       // starts long before the whole reply has been generated.
       let playing: Promise<void> = Promise.resolve();
       // Phone away from the PC: no PC voice, so Android's own (playBrowser -> native).
-      const engine = isSynced() ? s.engine : 'browser';
+      const engine = DIRECT_LOCAL ? 'browser' : isSynced() ? s.engine : 'browser';
       const speak = (sentence: string) => {
         const clean = cleanForSpeech(sentence, s.creator);
         if (!/[a-z0-9\u0900-\u097f]/i.test(clean)) return; // Hindi-only sentences are speech too
@@ -870,7 +873,7 @@ export function UltronPage() {
 
       const body = { model: s.model, messages, temperature: 0.6, max_tokens: s.replyStyle === 'short' ? 300 : 900 };
       const link = loadLink();
-      const routes: Array<[string, object, HeadersInit]> = !isSynced()
+      const routes: Array<[string, object, HeadersInit]> = DIRECT_LOCAL ? [] : !isSynced()
         ? // Standalone phone: the user's own cloud key, straight from the phone.
           [[`${link.cloudBase.replace(/\/+$/, '')}/chat/completions`, { ...body, model: link.cloudModel }, { Authorization: `Bearer ${link.cloudKey}` }]]
         : onPhone()
@@ -912,7 +915,7 @@ export function UltronPage() {
       // The brain adds live data, Gmail, PC control, memory and reminders,
       // streamed so speech starts on the first sentence. If it fails before
       // answering, we fall back to plain streaming chat below.
-      if (s.model !== LOCAL_MODEL && isSynced()) {
+      if ((DIRECT_LOCAL || s.model !== LOCAL_MODEL) && isSynced()) {
         try {
           const r = await fetch(hub() + '/v1/ultron/reply/stream', {
             method: 'POST',
@@ -950,8 +953,9 @@ export function UltronPage() {
             events.forEach(onEvent);
             if (chunk) feed(chunk);
           }
-        } catch {
+        } catch (error) {
           if (runId !== runIdRef.current) return;
+          if (DIRECT_LOCAL && !full) feed(`The local assistant request failed. Check the running Ultron server and Ollama model (${(error as Error).message}).`);
         } finally {
           orbRef.current.tools = 0;
           pollRef.current?.(); // "vision mode" and similar commands show at once
@@ -1864,15 +1868,15 @@ export function UltronPage() {
 
             <label>
               Brain
-              <select value={settings.model} onChange={(e) => update({ model: e.target.value as Settings['model'] })}>
-                <option value="ultron-free">Cloud first (fast, free, auto-fallback)</option>
+              <select disabled={DIRECT_LOCAL} value={settings.model} onChange={(e) => update({ model: e.target.value as Settings['model'] })}>
+                <option value="ultron-free">{DIRECT_LOCAL ? `Local Ollama (${CONFIGURED_LOCAL_MODEL})` : 'Cloud first (fast, free, auto-fallback)'}</option>
                 <option value="qwen3.5:2b">Local only (private, slower)</option>
               </select>
             </label>
 
             <label>
               Speech recognition
-              <select value={settings.ears} onChange={(e) => update({ ears: e.target.value as Settings['ears'] })}>
+              <select disabled={DIRECT_LOCAL} value={settings.ears} onChange={(e) => update({ ears: e.target.value as Settings['ears'] })}>
                 <option value="browser">Instant (browser, live captions; audio goes to Microsoft/Google)</option>
                 <option value="whisper">Private (local Whisper, ~2–4 s slower)</option>
               </select>
@@ -1891,9 +1895,9 @@ export function UltronPage() {
 
             <label>
               Voice engine
-              <select value={settings.engine} onChange={(e) => update({ engine: e.target.value as Settings['engine'] })}>
+              <select disabled={DIRECT_LOCAL} value={settings.engine} onChange={(e) => update({ engine: e.target.value as Settings['engine'] })}>
                 <option value="ultron">Ultron (deep, metallic)</option>
-                <option value="browser">Instant (browser neural voices)</option>
+                <option value="browser">{DIRECT_LOCAL ? 'Windows local speech' : 'Instant (browser neural voices)'}</option>
                 <option value="kokoro">Kokoro (local, ~3 s per sentence)</option>
               </select>
             </label>
@@ -1904,7 +1908,7 @@ export function UltronPage() {
                 <select value={settings.browserVoice} onChange={(e) => update({ browserVoice: e.target.value })}>
                   <option value="">Auto (best British voice)</option>
                   {voices
-                    .filter((v) => /^en/i.test(v.lang))
+                    .filter((v) => /^en/i.test(v.lang) && (!DIRECT_LOCAL || v.localService))
                     .map((v) => (
                       <option key={v.name} value={v.name}>
                         {v.name.replace(/^Microsoft /, '')} · {v.lang}
