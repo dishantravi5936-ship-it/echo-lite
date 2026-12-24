@@ -99,7 +99,7 @@ const NEW_CHAT = /^\W*(ultron\W+)?(start (a )?)?(new|fresh) (conversation|chat)\
 const FOLLOW_UP_MS = 30000; // wake word needed again after 30 s of quiet
 // Saying just one of these while Ultron talks stops it, with no reply.
 const LEARN_VOICE = /\b(learn|train on|record|set up|remember) my voice\b/i;
-const STOP_WORDS = /^\s*(ok(ay)?\s+)?((ultron|ultron)\s+)?(stop|wait|hold on|enough|shut up|quiet|ruko|bas|chup)\b[\s.!,]*(ultron|ultron|please)?[\s.!]*$/i;
+const STOP_WORDS = /^\s*(ok(ay)?\s+)?((?:hey[\s,]+)?echo[\s,]+|ultron[\s,]+)?(stop|wait|hold on|enough|shut up|quiet|ruko|bas|chup)\b[\s.!,]*(echo|ultron|please)?[\s.!]*$/i;
 const THRESHOLDS = [0.035, 0.026, 0.018, 0.012, 0.008];
 
 type Ring = { buf: Float32Array; pos: number; rate: number; stop: () => void };
@@ -418,6 +418,9 @@ export function UltronPage() {
 
   const ctxRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const micRequestRef = useRef(0);
+  const micStartingRef = useRef(false);
+  const resumeMicOnVisibleRef = useRef(false);
   const phoneEarsRef = useRef(false); // Android: mic on (the phone's own recognizer)
   const resumeRef = useRef<() => void>(() => {});
   const micAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -818,6 +821,7 @@ export function UltronPage() {
       orbRef.current.effort = 'easy';
       orbRef.current.tools = 0;
       go('thinking');
+      pollRef.current?.();
       say({ role: 'user', text });
       if (LEARN_VOICE.test(text)) setTour(VOICE);
 
@@ -1027,7 +1031,8 @@ export function UltronPage() {
   useEffect(() => {
     const tick = () => {
       // While the setup records your voice the desktop app must not answer it either.
-      const listening = streamRef.current || tourRef.current !== null ? 1 : 0;
+      const listening = (!DIRECT_LOCAL || !document.hidden) &&
+        (streamRef.current || tourRef.current !== null || phaseRef.current === 'thinking' || phaseRef.current === 'speaking') ? 1 : 0;
       fetch(`${hub()}/v1/ultron/events?client=hud&listening=${listening}`, { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : null))
         .then((d) => {
@@ -1077,7 +1082,7 @@ export function UltronPage() {
       if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore('sounded like noise');
       if (settingsRef.current.wakeWord) {
         // ponytail: fuzzy list of how speech-to-text tends to mishear "Ultron".
-        const WAKE = /\b(hey echo|hi echo|okay echo|ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
+        const WAKE = /\b((?:hey|hi|okay|ok)[\s,.-]+echo|ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
         // Only the first question needs the wake word; follow-ups within
         // FOLLOW_UP_MS of Ultron finishing a reply are heard directly.
         const awake = Date.now() < awakeRef.current;
@@ -1118,13 +1123,20 @@ export function UltronPage() {
 
   // ---------------------------------------------------------------- session
   const startMic = useCallback(async () => {
+    if (streamRef.current || micStartingRef.current || (DIRECT_LOCAL && document.hidden)) return;
+    micStartingRef.current = true;
+    const request = ++micRequestRef.current;
+    let pendingStream: MediaStream | null = null;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
+      pendingStream = stream;
+      if (request !== micRequestRef.current || (DIRECT_LOCAL && document.hidden)) return;
       const ctx = ctxRef.current ?? new AudioContext();
       ctxRef.current = ctx;
       await ctx.resume().catch(() => undefined); // created suspended in some browsers
+      if (request !== micRequestRef.current || (DIRECT_LOCAL && document.hidden)) return;
       const mic = ctx.createAnalyser();
       mic.fftSize = 1024;
       const src = ctx.createMediaStreamSource(stream);
@@ -1152,16 +1164,24 @@ export function UltronPage() {
       pcmRef.current?.stop();
       pcmRef.current = ring;
       streamRef.current = stream;
+      pendingStream = null;
       micAnalyserRef.current = mic;
       vadRef.current.floor = 0.01;
       if (phaseRef.current === 'idle') resume();
+      pollRef.current?.();
     } catch (e) {
+      if (request !== micRequestRef.current) return;
       orbBeat('errorAt');
       say({ role: 'system', text: `Microphone unavailable: ${(e as Error).message}` });
+    } finally {
+      pendingStream?.getTracks().forEach((track) => track.stop());
+      if (request === micRequestRef.current) micStartingRef.current = false;
     }
   }, [orbBeat, resume, say]);
 
   const stopMic = useCallback(() => {
+    micRequestRef.current++;
+    micStartingRef.current = false;
     void stopRecorder();
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
@@ -1169,6 +1189,7 @@ export function UltronPage() {
     pcmRef.current = null;
     micAnalyserRef.current = null;
     if (phaseRef.current === 'listening') go('idle');
+    pollRef.current?.();
   }, [go, stopRecorder]);
 
   const shutdown = useCallback(() => {
@@ -1278,6 +1299,38 @@ export function UltronPage() {
       void startMic();
     }
   }, [settings.autoListen, tour, startMic]);
+
+  // The floating companion owns listening while the expanded desktop window
+  // is minimized or closed. Return the mic to the HUD on restore if it had
+  // been listening before minimizing.
+  useEffect(() => {
+    if (!DIRECT_LOCAL) return;
+    const release = () => {
+      resumeMicOnVisibleRef.current = !!streamRef.current || micStartingRef.current;
+      if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
+        interrupt();
+        go('idle');
+      }
+      stopMic();
+      void fetch('/v1/ultron/events?client=hud&listening=0', {
+        headers: authHeaders(), keepalive: true,
+      }).catch(() => undefined);
+    };
+    const visibility = () => {
+      if (document.hidden) {
+        release();
+      } else if (resumeMicOnVisibleRef.current && tourRef.current === null) {
+        resumeMicOnVisibleRef.current = false;
+        void startMic();
+      }
+    };
+    document.addEventListener('visibilitychange', visibility);
+    window.addEventListener('pagehide', release);
+    return () => {
+      document.removeEventListener('visibilitychange', visibility);
+      window.removeEventListener('pagehide', release);
+    };
+  }, [go, interrupt, startMic, stopMic]);
 
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 1000);

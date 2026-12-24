@@ -194,6 +194,22 @@ class _Worker:
             raise value
         return value
 
+    def close_browser(self) -> None:
+        """Release only this worker's browser and driver, including stale targets."""
+        context, self._ctx = self._ctx, None
+        self._active = None
+        if context is not None:
+            try:
+                context.close()
+            except Exception:
+                pass
+        if hasattr(self, "_pw"):
+            try:
+                self._pw.stop()
+            except Exception:
+                pass
+            del self._pw
+
     def _page(self, devtools: bool = False, browser: str | None = None) -> Any:
         from playwright.sync_api import sync_playwright
 

@@ -123,7 +123,7 @@ def _elevenlabs_synthesize(
                 else {}
             ),
         },
-        timeout=120.0,
+        timeout=12.0 if os.environ.get("ECHO_LITE") == "1" else 120.0,
     )
 
 

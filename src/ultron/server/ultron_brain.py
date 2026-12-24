@@ -1278,15 +1278,15 @@ def _pilot(on: bool) -> str:
 _INSTANT: list[tuple[re.Pattern[str], Any]] = [
     (
         re.compile(
-            r"(please )?(exit|close|stop|end|leave|turn off|switch off|quit) "
-            r"(the )?pilot( mode)?( please)?[.!]?",
+            r"(please )?(?:(exit|close|stop|end|leave|turn off|switch off|quit|disable) "
+            r"(the )?pilot( mode)?|pilot mode off)( please)?[.!]?",
             re.I,
         ),
         lambda m: _pilot(False),
     ),
     (
         re.compile(
-            r"(please )?((open|start|turn on|switch to|go to|enter) )?(the )?"
+            r"(please )?((open|start|turn on|switch to|go to|enter|enable|activate) )?(the )?"
             r"pilot mode( on)?( please)?[.!]?",
             re.I,
         ),
@@ -1780,7 +1780,22 @@ def reply_events(conv: str, messages: list[dict[str, Any]], check_echo: bool = T
 
     from ultron.server import pilot_mode
 
-    if pilot_mode.active() and desktop_control_enabled():
+    # Pilot is an action mode. General questions still go to the normal brain.
+    # Match action verbs at the start (after a polite lead-in) so questions such
+    # as "Why is the sky blue?" and "How does an open circuit work?" aren't
+    # turned into desktop operations.
+    pilot_request = re.sub(
+        r"^\s*(?:(?:please|(?:can|could|would|will) you)\s+)*", "", last, flags=re.I
+    )
+    if pilot_mode.active() and desktop_control_enabled() and (
+        os.environ.get("ECHO_LITE") != "1"
+        or re.match(
+            r"(?:click|tap|press|open|launch|start|close|scroll|type|write|save|"
+            r"unmute|mute|select|go back|go to|play|pause|resume|skip|next|previous|"
+            r"sort|search|switch|minimi[sz]e|maximi[sz]e|add|subtract|calculate|"
+            r"enter|move|drag|find|fill|navigate|then)\b", pilot_request, re.I
+        )
+    ):
         yield from pilot_mode.run(conv, last)
         return
 
@@ -2256,7 +2271,7 @@ def echo_preview(request: Request):
     audio = echo_settings.online_speech("", preview=True)
     if audio is None:
         raise HTTPException(503, "Online voice unavailable. Check Hybrid mode and ElevenLabs configuration.")
-    return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+    return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store", "X-ECHO-Speech-Provider": "elevenlabs"})
 
 
 class _SpeakRequest(BaseModel):
@@ -2272,12 +2287,14 @@ def ultron_speak(req: _SpeakRequest, request: Request) -> Response:
     if os.environ.get("ECHO_LITE") == "1":
         from ultron.server import echo_settings
         audio = echo_settings.online_speech(req.text)
+        provider = "elevenlabs"
         if audio is None:
+            provider = "sapi"
             try:
                 audio = ultron_voice.sapi_wav(req.text)
             except Exception:
                 raise HTTPException(503, "Windows speech unavailable; try the local browser voice.") from None
-        return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store"})
+        return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store", "X-ECHO-Speech-Provider": provider})
     try:
         audio, sr = ultron_voice.synth(req.text)
     except Exception as exc:
@@ -2668,8 +2685,12 @@ def ultron_events(
 
     from ultron.server import assistant_tools
 
-    if client == "hud" and listening:
-        assistant_tools._HUD_LISTENING["at"] = _time.time()
+    if client == "hud":
+        if listening:
+            assistant_tools._HUD_LISTENING["at"] = _time.time()
+        elif os.environ.get("ECHO_LITE") == "1":
+            # Explicit release when the expanded HUD stops listening or hides.
+            assistant_tools._HUD_LISTENING["at"] = 0.0
     # A HUD tab that isn't listening leaves events for the desktop app to speak.
     take = client != "hud" or listening
     from ultron import owner_lock

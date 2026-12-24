@@ -75,3 +75,20 @@ The owner reported legacy Ultron and weather examples and a loop between pages f
 - The production frontend build and 164 frontend tests passed. The native launcher now resolves the compiled API HUD on reopening and its service worker excludes the native HUD navigation from the cached page fallback.
 - Ollama was unavailable during a subsequent live launch. Its existing configured model directory was located and the installed service restored, with `qwen3.5:4b` and `qwen2.5-coder:7b` listed. The ECHO API returned HTTP 200. No model was downloaded.
 - Real desktop verification passed through Windows UI Automation on the native ECHO Edge app window. After reopening via the corrected launcher, the tour was replayed from Settings. Five Next button invocations and one Finish invocation succeeded. All three tour navigation buttons disappeared and the HUD Settings button remained accessible.
+
+## Regression and qualification checkpoint — 2026-12-24
+
+- **Launcher & service watchdog**: Verified `ensure_services()` safely handles incomplete child-process doubles without `poll()` and restarts/stops owned services cleanly. Fixed [test_desktop_hud_launch.py](file:///d:/echo-lite/tests/test_desktop_hud_launch.py) so it mocks `_is_ultron` and `time.sleep` instead of waiting ~90 s on unstarted localhost probes.
+- **Deterministic ECHO routing**: Fixed natural-language YouTube controls in [echo_actions.py](file:///d:/echo-lite/src/ultron/server/echo_actions.py) so phrases like `"Play the first YouTube video"`, `"Play the second YouTube video"`, `"Pause the YouTube video"`, and `"Resume the YouTube video"` normalize and route properly. Added unit regression coverage in [test_echo_actions.py](file:///d:/echo-lite/tests/test_echo_actions.py) (5 passed in 0.16 s).
+- **Pilot / desktop tool tests**: Updated stale upstream mocks in [test_pilot_mode.py](file:///d:/echo-lite/tests/test_pilot_mode.py) to match the verified `focus(hwnd)` boolean return contract and installed-browser `Popen` launch polling (13 passed in 0.62 s).
+- **Backend regression suites (automated)**:
+  - `tests/server`: **530 passed** (0 failed, 189.12 s).
+  - `tests/speech`, `tests/engine`, `tests/security`: **1,469 passed, 176 skipped, 4 failed** (54.02 s). All 4 failures are `TestGemmaCppLive` requiring unconfigured optional Kaggle `gemma.cpp` weights (`BLOCKED` / not used by ECHO Lite). Zero failures in `speech`, `security`, or `ollama` engine tests.
+  - Top-level ECHO desktop suites (`test_brain_providers`, `test_desktop_hud_launch`, `test_desktop_language`, `test_desktop_omniroute`, `test_desktop_risky_keys`, `test_desktop_widget_dpi`, `test_echo_actions`, `test_owner_lock`, `test_pc_browser_choice`, `test_pc_open_app`, `test_pilot_mode`, `test_ultron_echo`, `test_voice_id`): **92 passed, 1 skipped** after fixing the two stale mocks in `test_pilot_mode.py`.
+  - Python core module imports validated (`IMPORTS_OK`).
+- **Frontend baseline (prior run in session)**: 164 Vitest tests passed and production Vite build succeeded. No frontend source files were modified in this checkpoint.
+- **Live desktop qualification notes (from prior session log)**:
+  - Explicit Chrome launch and YouTube search results verified (`PASS`); selected video URL reached, but live playback-advancing/pause verification remained `PARTIAL` due to memory admission gate (<1,200 MiB free RAM) and player timing.
+  - Live `Notepad` launch through `/v1/ultron/reply` created a process (`PASS` process launch; immediate title check can lag on cold start).
+  - Live settings confirmed `hybrid` mode, `chrome` preference, `qwen3.5:4b` local model, and both Gemini/ElevenLabs key presence flags (no secret values logged).
+  - Physical owner tests still recommended after any restart: wake word `"Hey ECHO"` + spoken request, ElevenLabs audible voice preview/playback, and spoken/HUD barge-in interruption.

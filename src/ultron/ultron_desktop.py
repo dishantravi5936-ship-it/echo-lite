@@ -69,12 +69,12 @@ _HALLUCINATION = re.compile(
     r"^\W*(thank you|thanks for watching|you|bye|\.+|okay)\W*$", re.I
 )
 _STOP = re.compile(
-    r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup)\b\W*$", re.I
+    r"^\W*(stop|wait|enough|quiet|shut up|cancel|ruko|bas|chup)\b(?:[\s,]+please)?\W*$", re.I
 )
 # ponytail: speech-to-text spellings of "Ultron"; add more here if it misses you.
 _ULTRON = r"(ultron|ultrons|iron ?tron|iron throne|ultran|ultrin|altron|alltron|all tron|ul tron|ultra on|ultraon|old ron|ultrón)"
 # The same local tiny Whisper detector recognizes the new phrase and the original fallback.
-_WAKE_ALIAS = r"(?:hey\s+echo|hi\s+echo|okay\s+echo)" if ECHO_LITE else r"(?!)"
+_WAKE_ALIAS = r"(?:(?:hey|hi|okay|ok)[\s,.-]+echo)" if ECHO_LITE else r"(?!)"
 _WAKE_PREFIX = re.compile(r"^\W*(?:" + _WAKE_ALIAS + r"|(?:hey|hi|he|okay|ok)?\W*" + _ULTRON + r")\b\W*", re.I)
 _WAKE_ANY = re.compile(
     r"\b(?:" + _WAKE_ALIAS + "|" + _ULTRON + r")\b", re.I
@@ -190,9 +190,74 @@ def _stt_language() -> str:
     return os.environ.get("ULTRON_STT_LANGUAGE", "").strip().lower() or "en"
 
 
+def _ensure_echo_ollama() -> bool:
+    """Reuse the installed server and configured weights, including after a reboot."""
+    import shutil
+
+    base = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rstrip("/")
+    model = os.environ.get("ULTRON_SERVE_MODEL", "qwen3.5:4b")
+
+    def available() -> bool | None:
+        try:
+            response = httpx.get(f"{base}/api/tags", timeout=3, trust_env=False)
+            response.raise_for_status()
+            return any(item.get("name") == model for item in response.json().get("models", []))
+        except (httpx.HTTPError, ValueError):
+            return None
+
+    ready = available()
+    if ready is not None:
+        if not ready:
+            log.error("Running Ollama does not list the configured model %s", model)
+        return ready
+
+    executable = shutil.which("ollama.exe")
+    if not executable:
+        installed = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"
+        if installed.is_file():
+            executable = str(installed)
+    if not executable:
+        log.error("The installed Ollama executable could not be found")
+        return False
+
+    env = dict(os.environ)
+    # A long-running shell may have an old environment. Use the user's
+    # existing model directory when Windows has an explicit setting for it.
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as key:
+            configured, _ = winreg.QueryValueEx(key, "OLLAMA_MODELS")
+            if configured:
+                env["OLLAMA_MODELS"] = os.path.expandvars(str(configured))
+    except OSError:
+        pass
+    env["OLLAMA_NOPRUNE"] = "1"
+    try:
+        # Ollama is a shared local service and remains independent of ECHO quit.
+        subprocess.Popen(
+            [executable, "serve"], env=env, cwd=ROOT,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            creationflags=NOWIN,
+        )
+    except OSError:
+        log.error("Could not start the existing Ollama installation")
+        return False
+    for _ in range(25):
+        ready = available()
+        if ready is not None:
+            if not ready:
+                log.error("Ollama started but the configured model %s is unavailable", model)
+            return ready
+        time.sleep(1)
+    log.error("Ollama did not become ready")
+    return False
+
+
 def ensure_services() -> bool:
     """Start OmniRoute and the Ultron server (hidden) unless already running."""
     global API, HUD, HUD_PORT
+    if ECHO_LITE and os.environ.get("ULTRON_SERVE_ENGINE") == "ollama" and not _ensure_echo_ollama():
+        return False
     out = open(HOME_DIR / "desktop-services.log", "ab")  # noqa: SIM115 -- lives as long as the children
     if _uses_local_omniroute() and not _port_open(20128):
         omni = Path(os.environ.get("APPDATA", "")) / "npm" / "omniroute.cmd"
@@ -261,7 +326,11 @@ def ensure_services() -> bool:
     for _ in range(90):
         if (not _uses_local_omniroute() or _port_open(20128)) and _is_ultron(port) and _is_hud(HUD_PORT):
             return True
-        if any(child.poll() not in (None, 0) for child in _CHILDREN):
+        if any(
+            callable(poll := getattr(child, "poll", None))
+            and poll() not in (None, 0)
+            for child in _CHILDREN
+        ):
             break
         time.sleep(1)
     log.error("Desktop startup failed. Inspect desktop-services.log in %s", HOME_DIR)
@@ -388,7 +457,7 @@ class Mouth:
         self.s = settings
         self.q: queue.Queue[tuple[int, str]] = queue.Queue()
         # Sentences are synthesized one ahead of playback, so there's no gap between them.
-        self.ready: queue.Queue[tuple[int, str, object]] = queue.Queue()
+        self.ready: queue.Queue[tuple[int, str, object, str]] = queue.Queue()
         self.gen = 0
         self.busy = False
         self.synth_busy = False
@@ -410,7 +479,10 @@ class Mouth:
         import sounddevice as sd
 
         self.gen += 1
-        sd.stop()
+        try:
+            sd.stop()
+        except Exception:
+            pass
         if self._sapi is not None:
             try:
                 self._sapi.Speak("", 3)  # SVSFlagsAsync | SVSFPurgeBeforeSpeak
@@ -447,6 +519,7 @@ class Mouth:
             if gen != self.gen:
                 continue
             audio = None
+            provider = "sapi"
             if ECHO_LITE:
                 from ultron.server import echo_settings
                 if echo_settings.get()["mode"] == "hybrid":
@@ -457,6 +530,7 @@ class Mouth:
                         response = httpx.post(f"{API}/v1/ultron/speak", json={"text": text[:1500]}, timeout=25)
                         if response.is_success:
                             audio = sf.read(io.BytesIO(response.content), dtype="float32")
+                            provider = response.headers.get("X-ECHO-Speech-Provider", "sapi")
                     except Exception:
                         pass
                     finally:
@@ -464,12 +538,14 @@ class Mouth:
             elif not self.s["private_voice"] and os.environ.get("ULTRON_PRIVATE_VOICE") != "1":
                 try:
                     audio = self._edge(text)
+                    provider = "edge" if audio is not None else "sapi"
                 except Exception as exc:
                     log.warning(
                         "Online voice failed (%s); using the offline voice",
                         type(exc).__name__,
                     )
-            self.ready.put((gen, text, audio))
+            if gen == self.gen:
+                self.ready.put((gen, text, audio, provider))
 
     def _loop(self) -> None:
         import comtypes
@@ -477,19 +553,33 @@ class Mouth:
 
         comtypes.CoInitialize()
         while True:
-            gen, text, audio = self.ready.get()
+            gen, text, audio, provider = self.ready.get()
             if gen != self.gen:
                 continue
             self.busy = True
             self.said.append((time.time(), text))
+            started = time.monotonic()
             try:
                 if gen == self.gen:
+                    if ECHO_LITE:
+                        log.info("Speech playback started (%s)", provider)
                     if audio is not None:
-                        with AUDIO_LOCK:
-                            sd.play(*audio)
-                            sd.wait()
+                        try:
+                            with AUDIO_LOCK:
+                                sd.play(*audio)
+                                sd.wait()
+                        except Exception:
+                            if not ECHO_LITE or gen != self.gen:
+                                raise
+                            log.warning("Audio playback unavailable; using SAPI")
+                            provider = "sapi"
+                            self._local(text, gen)
                     else:
                         self._local(text, gen)
+                    if ECHO_LITE:
+                        log.info("Speech playback %s (%s, %.2fs)",
+                                 "finished" if gen == self.gen else "interrupted",
+                                 provider, time.monotonic() - started)
             except Exception:
                 log.warning("Speaking failed", exc_info=True)
             finally:
@@ -623,6 +713,7 @@ class Ears:
     def __init__(self, app: UltronApp):
         self.app = app
         self.restart = threading.Event()
+        self._follow_until = 0.0
 
     def _models(self):
         from faster_whisper import WhisperModel
@@ -705,12 +796,14 @@ class Ears:
         while not self.restart.is_set():
             chunk = stream.read(CHUNK)[0][:, 0]
             if not s["listening"] or self.app.hud_listening:
+                pre.clear()
                 self.app.set_state("paused")
                 continue
             level = float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2)))
             follow = (
                 not mouth.speaking
-                and time.time() - mouth.last_spoke < s["follow_up_s"]
+                and (time.time() - mouth.last_spoke < s["follow_up_s"]
+                     or time.monotonic() < self._follow_until)
                 and self.app.conversing
             )
             # While Ultron talks (and for the room's echo just after) its own voice reaches the
@@ -744,10 +837,28 @@ class Ears:
                 frames = [*pre, *frames]
                 pre.clear()
                 heard = self.burst_text(wake, audio)
-                if _WAKE_ANY.search(heard) and voice_id.is_owner(audio):
+                if (
+                    _WAKE_ANY.search(heard)
+                    and voice_id.is_owner(audio)
+                    and (not ECHO_LITE or not mouth.speaking or not mouth.echo(heard))
+                ):
+                    if ECHO_LITE:
+                        log.info("Wake accepted (%s)", "ECHO" if re.search(_WAKE_ALIAS, heard, re.I) else "Ultron fallback")
                     mouth.stop()
                     self.app.set_state("hearing")
-                    self._hear(stream, stt, frames, noise, wake_word=True)
+                    wake_only = ECHO_LITE and not _WAKE_PREFIX.sub("", heard).strip(" .,!?:-")
+                    self._hear(stream, stt, frames, noise, wake_word=True, wake_only=wake_only)
+                elif (
+                    ECHO_LITE
+                    and mouth.speaking
+                    and _STOP.fullmatch(heard.strip())
+                    and voice_id.is_owner(audio)
+                    and not mouth.echo(heard)
+                ):
+                    log.info("Spoken stop accepted")
+                    mouth.stop()
+                    self.app.conversing = False
+                    self._follow_until = 0
                 elif (
                     mouth.speaking
                     and is_barge_in(
@@ -767,18 +878,35 @@ class Ears:
                     "speaking" if mouth.speaking else "follow" if follow else "idle"
                 )
 
-    def _hear(self, stream, stt, frames, noise, wake_word: bool) -> None:
+    def _listen_for_followup(self) -> None:
+        self.app.conversing = True
+        self._follow_until = time.monotonic() + 12
+        self.app.set_state("follow")
+
+    def _hear(self, stream, stt, frames, noise, wake_word: bool, wake_only: bool = False) -> None:
         s = self.app.s
         start = last_voice = time.time()
         voiced = bool(frames)
+        command_started = not wake_only
         while time.time() - start < 20:
+            if ECHO_LITE and (not s["listening"] or self.app.hud_listening or self.restart.is_set()):
+                return
             chunk = stream.read(CHUNK)[0][:, 0]
             frames.append(chunk)
             if float(np.sqrt(np.mean(chunk.astype(np.float32) ** 2))) > max(
                 noise * 2.5, 400
             ):
                 last_voice, voiced = time.time(), True
-            if voiced and time.time() - last_voice > s["pause_s"]:
+                command_started = True
+            if wake_only and not command_started:
+                # A standalone wake phrase is followed by a deliberate pause
+                # on many PCs. Keep the mic open without talking over it.
+                if time.time() - start >= 3.5:
+                    self._listen_for_followup()
+                    log.info("Wake-only phrase accepted; awaiting command")
+                    return
+                continue
+            if voiced and time.time() - last_voice > (max(1.3, s["pause_s"]) if ECHO_LITE else s["pause_s"]):
                 break
             if not voiced and time.time() - start > 5:
                 self.app.set_state("idle")
@@ -800,7 +928,12 @@ class Ears:
                 sf.write(samples, audio, SR, format="WAV", subtype="PCM_16")
                 response = httpx.post(f"{API}/v1/speech/transcribe", files={"file": ("utterance.wav", samples.getvalue(), "audio/wav")}, data={"language": "en"}, timeout=30)
                 response.raise_for_status()
-                text = response.json().get("text", "").strip()
+                result = response.json()
+                if result.get("ignored"):
+                    return
+                text = result.get("text", "").strip()
+                if not text:
+                    stt = self._wake_model
             except Exception:
                 log.warning("Shared local speech transcription unavailable; trying the wake model")
                 stt = self._wake_model
@@ -809,14 +942,21 @@ class Ears:
                 initial_prompt=_STT_HINTS, hotwords=os.environ.get("ULTRON_STT_HOTWORDS", "").strip() or None)
             text = " ".join(seg.text for seg in segs).strip()
         text = _WAKE_PREFIX.sub("", text).strip()
+        # The initial tiny-model check has already validated the wake phrase.
+        # The longer transcription occasionally drops the "Hey" from ECHO.
+        if ECHO_LITE and wake_word:
+            text = re.sub(r"^\W*echo\b\W*", "", text, flags=re.I).strip()
         if ECHO_LITE:
             log.info("Transcribed local utterance (%d characters)", len(text))
         else:
             log.info("Heard: %s", text[:200])
         if not text or _HALLUCINATION.match(text):
             if wake_word:
-                self.app.mouth.say("Yes, sir?")
-                self.app.conversing = True
+                if ECHO_LITE:
+                    self._listen_for_followup()
+                else:
+                    self.app.mouth.say("Yes, sir?")
+                    self.app.conversing = True
             return
         if not voice_id.is_owner(audio):
             log.info("Ignored: not the owner's voice")
@@ -829,7 +969,9 @@ class Ears:
         if _STOP.match(text):
             self.app.mouth.stop()
             self.app.conversing = False
+            self._follow_until = 0
             return
+        self._follow_until = 0
         self.app.conversing = True
         threading.Thread(target=self.app.brain.ask, args=(text,), daemon=True).start()
 

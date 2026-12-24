@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import threading
@@ -15,6 +16,7 @@ _CONFIG = get_config_dir() / "echo-settings.json"
 _LOCK = threading.Lock()
 _DEFAULTS = {"mode": "offline", "browser": "chrome", "voice_id": "JBFqnCBsd6RMkjVDRZzb", "online_voice": True}
 _APPROVED_SPEECH: dict[str, float] = {}
+log = logging.getLogger(__name__)
 
 
 def get() -> dict:
@@ -33,7 +35,7 @@ def update(**values) -> dict:
     if "voice_id" in values and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", values["voice_id"]):
         raise ValueError("Enter a valid authorized ElevenLabs voice ID.")
     with _LOCK:
-        settings = {**get(), **{key: value for key, value in values.items() if key in _DEFAULTS or key == "gemini_model"}}
+        settings = {**get(), **{key: value for key, value in values.items() if key in _DEFAULTS or key in {"gemini_model", "gemini_backup_model"}}}
         _CONFIG.parent.mkdir(parents=True, exist_ok=True)
         temp = _CONFIG.with_suffix(".tmp")
         temp.write_text(json.dumps(settings, indent=2), encoding="utf-8")
@@ -45,18 +47,26 @@ def update(**values) -> dict:
         worker = browser_control._worker
         if worker is not None and worker._ctx is not None:
             try:
-                def close_owned(w):
-                    w._ctx.close()
-                    w._ctx = None
-                worker.call(close_owned, timeout=8)
+                worker.call(lambda w: w.close_browser(), timeout=8)
             except Exception:
                 pass
     return settings
 
 
 def key(name: str) -> str:
-    from ultron.server.cloud_router import _load_keys
-    return os.environ.get(name) or _load_keys().get(name, "")
+    # configure-cloud.cmd can replace a key while the app is running. Prefer
+    # the isolated runtime file over the inherited startup environment.
+    try:
+        for line in reversed((_CONFIG.parent / "cloud-keys.env").read_text(encoding="utf-8-sig").splitlines()):
+            key_name, separator, value = line.partition("=")
+            if separator and key_name.strip() == name:
+                value = value.strip()
+                if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                    value = value[1:-1]
+                return value
+    except OSError:
+        pass
+    return os.environ.get(name, "")
 
 
 def status() -> dict:
@@ -91,39 +101,87 @@ def public_reason(prompt: str) -> str:
     try:
         if not token:
             raise ValueError("Missing Gemini key")
-        selected = get().get("gemini_model")
-        if not selected:
+        def text_models() -> list[str]:
             models = discover_gemini()
-            choices = [model for model in models if "flash" in model and not any(word in model for word in ("image", "audio", "live", "tts", "preview", "experimental"))]
+            # generateContent is also advertised by specialized Omni models.
+            # Restrict automatic selection to the numbered text Flash family.
+            choices = [model for model in models if re.fullmatch(
+                r"gemini-\d+(?:\.\d+)?-flash(?:-lite)?(?:-preview)?", model
+            )]
             if not choices:
                 raise ValueError("No available text Flash model")
-            selected = sorted(choices, reverse=True)[0]
-            update(gemini_model=selected)
+            def priority(model: str):
+                version = tuple(int(part) for part in model.split("-")[1].split("."))
+                return ("lite" not in model, "preview" not in model, version)
+            return sorted(choices, key=priority, reverse=True)
+
+        config = get()
+        selected = config.get("gemini_model")
+        discovered = [] if selected else text_models()
+        selected = selected or discovered[0]
         base = ultron_brain.PROVIDERS["gemini"][0]
-        with httpx.Client(timeout=20, trust_env=False) as client:
-            r = client.post(f"{base}/chat/completions", headers={"Authorization": f"Bearer {token}"},
-                            json={"model": selected, "messages": [{"role": "system", "content": "You are ECHO. Answer the public question concisely in professional English."}, {"role": "user", "content": prompt}], "max_tokens": 450})
-            r.raise_for_status()
-            answer = r.json()["choices"][0]["message"]["content"].strip()
-        if not answer:
-            raise ValueError("Empty online response")
+        started = time.monotonic()
+        with httpx.Client(timeout=httpx.Timeout(12, connect=4), trust_env=False) as client:
+            def request_model(model: str) -> str:
+                response = client.post(
+                    f"{base}/chat/completions",
+                    headers={"Authorization": f"Bearer {token}"},
+                    json={"model": model, "messages": [
+                        {"role": "system", "content": "You are ECHO. Answer the public question in one to three short spoken English sentences, with no markdown, lists or code."},
+                        {"role": "user", "content": prompt},
+                    ], "max_tokens": 450},
+                )
+                response.raise_for_status()
+                answer = (response.json()["choices"][0]["message"].get("content") or "").strip()
+                if not answer:
+                    raise ValueError("Empty online response")
+                return answer
+
+            actual = selected
+            try:
+                answer = request_model(selected)
+            except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError) as first_error:
+                code = first_error.response.status_code if isinstance(first_error, httpx.HTTPStatusError) else None
+                if code is not None and code not in (400, 403, 404, 408, 429, 500, 502, 503, 504):
+                    raise
+                if get()["mode"] != "hybrid":
+                    raise
+                backup = config.get("gemini_backup_model")
+                if not backup or backup == selected:
+                    options = discovered or text_models()
+                    backup = next((model for model in options if model != selected), None)
+                if not backup:
+                    raise
+                log.warning("Gemini %s unavailable (%s%s); trying %s", selected,
+                            type(first_error).__name__, f", HTTP {code}" if code else "", backup)
+                answer = request_model(backup)
+                actual = backup
+                update(gemini_backup_model=backup)
+        if not config.get("gemini_model"):
+            update(gemini_model=actual)
+        ultron_brain._BRAIN.update(model=actual, ms=int((time.monotonic() - started) * 1000))
         with _LOCK:
             now = time.monotonic()
             for text in list(_APPROVED_SPEECH):
                 if _APPROVED_SPEECH[text] < now:
                     _APPROVED_SPEECH.pop(text, None)
-            for sentence in re.split(r"(?<=[.!?])\s+", answer):
+            for sentence in re.split(r"(?<=[.!?…।])\s+", answer):
                 if sentence.strip() and not looks_secret(sentence) and redact(sentence) == sentence:
                     _APPROVED_SPEECH[sentence.strip()] = now + 90
             if not looks_secret(answer) and redact(answer) == answer:
                 _APPROVED_SPEECH[answer] = now + 90
+        log.warning("Gemini public answer received from %s", actual)
         return answer
-    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError):
+    except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError, AttributeError) as exc:
+        status_code = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        log.warning("Gemini unavailable (%s%s); local fallback", type(exc).__name__,
+                 f", HTTP {status_code}" if status_code else "")
         try:
             local = ultron_brain._chat([{"role": "user", "content": prompt}], False).get("content", "")
         except Exception:
             local = "Local reasoning is unavailable right now."
-        return f"Gemini unavailable. Local fallback: {local}"
+        reason = f" (HTTP {status_code})" if status_code else ""
+        return f"Gemini unavailable{reason}. Local fallback: {local}"
 
 
 def online_speech(text: str, preview: bool = False) -> bytes | None:
@@ -143,6 +201,10 @@ def online_speech(text: str, preview: bool = False) -> bytes | None:
     if not token:
         return None
     try:
-        return ElevenLabsTTSBackend(api_key=token, model="eleven_flash_v2_5", voice_id=config["voice_id"]).synthesize(text, output_format="wav").audio
+        result = ElevenLabsTTSBackend(api_key=token, model="eleven_flash_v2_5", voice_id=config["voice_id"]).synthesize(text, output_format="wav")
+        if len(result.audio) <= 44:
+            return None
+        log.warning("ElevenLabs synthesis received (%d bytes)", len(result.audio))
+        return result.audio
     except (RuntimeError, ValueError):
         return None

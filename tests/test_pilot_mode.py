@@ -142,7 +142,7 @@ def test_open_reuses_an_open_app_and_tab(monkeypatch):
     monkeypatch.setitem(
         sys.modules,
         "ultron.server.desktop_control",
-        types.SimpleNamespace(focus=focused.append),
+        types.SimpleNamespace(focus=lambda hwnd: (focused.append(hwnd) or True)),
     )
     out = pc_control.run("open_app", {"name": "Calculator"}, "open calculator")
     assert (
@@ -184,13 +184,24 @@ def test_no_command_is_never_reported_as_done(monkeypatch):
 
 
 def test_open_app_understands_edge_browser(monkeypatch):
-    from ultron.server import pc_control
+    from ultron.server import browser_control, pc_control
 
     asked = []
-    monkeypatch.setattr(pc_control, "_running", lambda app: asked.append(app))
+    launched = []
+
+    def fake_running(app):
+        asked.append(app)
+        return 77 if len(asked) >= 2 else None
+
+    import subprocess
+
+    monkeypatch.setattr(pc_control, "_running", fake_running)
     monkeypatch.setattr(pc_control, "_MAC", False)  # the Windows alias list
-    monkeypatch.setattr(pc_control, "open_path", lambda target: None)
+    monkeypatch.setattr(browser_control, "installed_browser", lambda b: f"C:/fake/{b}.exe")
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **_kw: launched.append(list(cmd)))
     out = pc_control.run(
         "open_app", {"name": "the Edge browser"}, "open the edge browser"
     )
-    assert asked == ["edge"] and out == "Opened the Edge browser."
+    assert asked == ["edge", "edge"]
+    assert launched == [["C:/fake/edge.exe"]]
+    assert out == "Opened Edge."

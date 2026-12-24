@@ -693,6 +693,21 @@ def _elements(win: Any, limit: int = 120) -> list[_El]:
     return _snapshot(win, fresh=True)[:limit]
 
 
+def calculator_display(win: Any) -> str | None:
+    """Read the known visible Calculator result without scanning other text."""
+    if win is None or (win.Name or "").casefold() != "calculator":
+        return None
+    try:
+        result = win.TextControl(AutomationId="CalculatorResults", searchDepth=12)
+        if result.Exists(0.2) and not result.IsOffscreen:
+            value = result.Name or ""
+            if re.fullmatch(r"Display is [0-9.,+\-eE ]+", value):
+                return value
+    except Exception:
+        pass
+    return None
+
+
 # What desktop_elements last showed the model per window: "#12" means this list.
 _SHOWN: dict[int, list[_El]] = {}
 
@@ -1050,6 +1065,7 @@ def execute(action: str, args: dict[str, Any]) -> str:
             # Pilot mode (GLIDE) reads the screen again itself: no checking here,
             # which took ~0.8 s a click.
             before = [] if GLIDE else [e.name for e in _snapshot(win)]
+            calculator_before = calculator_display(win) if not GLIDE else None
             dialogs = _dialogs(win)
             if not focus(win.NativeWindowHandle):
                 return f"Windows wouldn't let me focus {win.Name}."
@@ -1065,6 +1081,11 @@ def execute(action: str, args: dict[str, Any]) -> str:
             changed = False
             for _ in range(0 if GLIDE else 5):
                 time.sleep(0.5)
+                if calculator_before:
+                    calculator_after = calculator_display(win)
+                    if calculator_after and (calculator_after != calculator_before or ctrl.name in {"Clear", "Clear entry"}):
+                        outcome = "the page changed" if calculator_after != calculator_before else "the display is already clear"
+                        return f"Clicked “{ctrl.name}” in Calculator; {outcome}. {calculator_after}."
                 changed = [e.name for e in _snapshot(win, fresh=True)] != before
                 if changed:
                     break

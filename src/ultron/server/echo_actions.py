@@ -30,24 +30,43 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
     if browser:
         echo_settings.update(browser=selected)
 
-    def work(worker):
+    def youtube_host(host: str) -> bool:
+        return host == "youtube.com" or host.endswith(".youtube.com")
+
+    def playback_advances(page, video) -> None:
+        # Ads may start playing before the requested video. Wait for the actual
+        # media, then independently check that its playback position advances.
+        page.wait_for_function(
+            "() => {const v=document.querySelector('video'); return v && !v.paused && v.readyState >= 2 && !document.querySelector('#movie_player.ad-showing')}",
+            timeout=12000,
+        )
+        start_time = video.evaluate("v => v.currentTime")
+        page.wait_for_function(
+            "start => {const v=document.querySelector('video'); return v && !v.paused && v.currentTime > start + 0.25}",
+            arg=start_time,
+            timeout=6000,
+        )
+
+    def work(worker, operation=action):
         page = worker._page(browser=selected)
         host = (urlparse(page.url).hostname or "").lower()
-        if action == "tab":
+        if operation == "tab":
             page = worker._ctx.new_page()
             worker._active = page
+            worker._echo_last_host = ""
             page.bring_to_front()
             return f"Opened a new tab in {selected.title()}."
-        if action in {"open", "google", "youtube", "search"}:
-            youtube = action == "youtube" or (action == "search" and host.endswith("youtube.com"))
-            url = query if action == "open" else (f"https://www.youtube.com/results?search_query={quote_plus(query)}" if youtube else f"https://www.google.com/search?q={quote_plus(query)}")
+        if operation in {"open", "google", "youtube", "search"}:
+            youtube = operation == "youtube" or (operation == "search" and youtube_host(host))
+            url = query if operation == "open" else (f"https://www.youtube.com/results?search_query={quote_plus(query)}" if youtube else f"https://www.google.com/search?q={quote_plus(query)}")
             page.goto(url, wait_until="domcontentloaded", timeout=22000)
             page.bring_to_front()
             actual = urlparse(page.url)
+            worker._echo_last_host = actual.hostname or ""
             expected = urlparse(url)
             if actual.hostname != expected.hostname and (actual.hostname or "").removeprefix("www.") != (expected.hostname or "").removeprefix("www."):
                 return f"{selected.title()} reached {actual.hostname or 'a different page'}; please check the visible browser."
-            if action == "open":
+            if operation == "open":
                 return f"Opened {actual.hostname} in {selected.title()}."
             if youtube:
                 try:
@@ -56,8 +75,8 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
                     return f"Opened the YouTube search in {selected.title()}, but its results are not visible yet. Check the browser for a consent or network prompt."
                 return f"YouTube results for {query} are visible in {selected.title()}. Choose a result by number or title."
             return f"Google search for {query} is open in {selected.title()}."
-        if action == "play":
-            if not host.endswith("youtube.com") or urlparse(page.url).path != "/results":
+        if operation == "play":
+            if not youtube_host(host) or urlparse(page.url).path != "/results":
                 if query in {"first", "first video", "first result", "second", "second video", "second result"}:
                     return "Search YouTube first, then select a visible result."
                 page.goto(f"https://www.youtube.com/results?search_query={quote_plus(query)}", wait_until="domcontentloaded", timeout=22000)
@@ -72,9 +91,9 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
                     candidates.append((title, href, item))
             if not candidates:
                 return "No matching visible YouTube videos were found."
-            if query in ("first", "first video", "first result"):
+            if query in ("first", "first video", "first result", "first youtube video", "1st", "1st video", "1st result"):
                 chosen = candidates[0]
-            elif query in ("second", "second video", "second result") and len(candidates) > 1:
+            elif query in ("second", "second video", "second result", "second youtube video", "2nd", "2nd video", "2nd result") and len(candidates) > 1:
                 chosen = candidates[1]
             else:
                 matches = [item for item in candidates if query.casefold() == item[0].casefold() or query.casefold() in item[0].casefold()]
@@ -93,29 +112,49 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
                     play = page.locator("button.ytp-play-button").first
                     if play.is_visible():
                         play.click(timeout=5000)
-                page.wait_for_function("() => {const v=document.querySelector('video'); return v && !v.paused && v.readyState >= 2}", timeout=10000)
+                playback_advances(page, video)
                 return f"Playing {title} in {selected.title()}."
             except Exception:
                 return f"Opened the selected video, {title}, in {selected.title()}. Playback is not verified."
-        if action in {"pause", "resume"}:
-            if not host.endswith("youtube.com") or urlparse(page.url).path != "/watch":
+        if operation in {"pause", "resume"}:
+            if not youtube_host(host) or urlparse(page.url).path != "/watch":
                 return "I don't have an active selected YouTube video."
+            page.bring_to_front()
             video = page.locator("video").first
             if not video.count():
                 return "The selected video player is unavailable."
             paused = bool(video.evaluate("v => v.paused"))
-            wanted = action == "pause"
+            wanted = operation == "pause"
             if paused != wanted:
                 button = page.locator("button.ytp-play-button").first
                 if not button.is_visible():
                     return "The video playback control isn't visible."
                 button.click(timeout=5000)
                 page.wait_for_function("paused => document.querySelector('video')?.paused === paused", arg=wanted, timeout=5000)
+            if not wanted:
+                try:
+                    playback_advances(page, video)
+                except Exception:
+                    return "The player was resumed, but the requested video has not started advancing yet."
             return "Paused the selected video." if wanted else "Resumed the selected video."
         return "Unknown browser operation."
 
+    def recover(worker):
+        try:
+            return work(worker)
+        except Exception as exc:
+            if type(exc).__name__ != "TargetClosedError":
+                raise
+            previous_host = getattr(worker, "_echo_last_host", "")
+            worker.close_browser()
+            # Reopen explicit navigation once if the user closed the controlled
+            # target. Never replay a click or a playback command on a new page.
+            if action in {"open", "google", "youtube", "search", "tab"}:
+                return work(worker, "youtube" if action == "search" and youtube_host(previous_host) else action)
+            return "The controlled browser was closed. Open or search YouTube again."
+
     try:
-        return browser_control._w().call(work, timeout=50)
+        return browser_control._w().call(recover, timeout=85)
     except Exception as exc:
         return f"{selected.title()} operation could not be verified ({type(exc).__name__}). Check the visible browser and network."
 
@@ -134,19 +173,12 @@ def observe_window(read_text: bool = False) -> str:
         controls = [entry for entry in desktop._snapshot(win, fresh=True) if not entry.password]
         names = list(dict.fromkeys(redact(entry.name) for entry in controls
             if entry.name and not looks_secret(entry.name)
-            and entry.type in {"Button", "MenuItem", "Hyperlink", "ComboBox"}))[:20]
+            and entry.type in {"Button", "MenuItem", "Hyperlink", "ComboBox"}))[:35 if title.casefold() == "calculator" else 20]
         result = f"Active-window observation: {title}."
         if names:
             result += " Visible controls: " + ", ".join(names) + "."
-        if title.casefold() == "calculator":
-            for i, (control, _) in enumerate(auto.WalkControl(win, maxDepth=12)):
-                if i > 300:
-                    break
-                if getattr(control, "AutomationId", "") == "CalculatorResults" and not control.IsOffscreen:
-                    value = control.Name or ""
-                    if re.fullmatch(r"Display is [0-9.,+\-eE ]+", value):
-                        result += " " + value + "."
-                    break
+        if value := desktop.calculator_display(win):
+            result += " " + value + "."
         if not read_text:
             return result if names else result + " Windows did not expose named visible controls."
         # Browser accessibility exposes element labels, and Notepad exposes the
@@ -284,7 +316,8 @@ def handle(conv: str, text: str, said: str, run_tool) -> str | None:
     if m := re.fullmatch(r"(?:enable |switch to |turn on )?(offline|hybrid)(?: mode)?", low):
         echo_settings.update(mode=m[1])
         return f"{m[1].title()} mode enabled."
-    if m := re.fullmatch(r"(?:ask gemini(?: \(public\))?|public gemini)\s*[:,-]\s*(.+)", text, re.I):
+    # Whisper may omit the colon in a spoken "Ask Gemini ...".
+    if m := re.fullmatch(r"(?:ask gemini(?: \(public\))?|public gemini)(?:\s*[:,-]\s*|\s+(?:to\s+)?)(.+)", text, re.I):
         return echo_settings.public_reason(m[1])
     if low in {"what can you do", "what are your capabilities", "who are you"}:
         return "I'm ECHO. I can answer questions locally, open applications, create approved text documents, browse and control YouTube in Hybrid mode, read visible controls in the active window, set reminders and remember preferences."
@@ -327,14 +360,22 @@ def handle(conv: str, text: str, said: str, run_tool) -> str | None:
         return _browser_job("tab", browser=m[1])
     if m := re.fullmatch(r"(?:search (google|youtube)(?: for)?|search for|search) (.+?)(?: in (chrome|edge))?", text, re.I):
         return _browser_job(m[1].lower() if m[1] else "search", m[2], m[3].lower() if m[3] else None)
-    if m := re.fullmatch(r"play (?:the )?(.+?)(?: on youtube)?", text, re.I):
+    if m := re.fullmatch(r"play (?:the )?(.+?)( on youtube)?", text, re.I):
         from ultron.server import browser_control
-        if browser_control._worker is not None and browser_control._worker._ctx is not None:
-            return _browser_job("play", m[1].lower())
-    if low in {"pause", "pause it", "pause playback", "pause the video", "resume", "resume it", "resume playback", "resume the video"}:
+        if m[2] or (browser_control._worker is not None and browser_control._worker._ctx is not None):
+            target = re.sub(r"\s+youtube\s+(video|result)$", r" \1", m[1].strip(), flags=re.I).lower()
+            return _browser_job("play", target)
+    if low in {
+        "pause", "pause it", "pause playback", "pause video", "pause the video",
+        "pause youtube", "pause youtube video", "pause the youtube video",
+        "resume", "resume it", "resume playback", "resume video", "resume the video",
+        "resume youtube", "resume youtube video", "resume the youtube video",
+    }:
         from ultron.server import browser_control
         if browser_control._worker is not None and browser_control._worker._ctx is not None:
             return _browser_job("pause" if low.startswith("pause") else "resume")
+        if "youtube" in low or "the video" in low:
+            return "I don't have an active selected YouTube video."
     if re.fullmatch(r"(?:describe|observe|look at) (?:my |the )?(?:active window|screen) visually", low):
         return visual_window()
     if re.fullmatch(r"(?:what(?: is|'s) on my screen|what can you see on my screen|which application is open|what buttons are visible|describe my screen|read the text in this window|read this window|what is on the screen)", low):
