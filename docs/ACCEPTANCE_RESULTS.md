@@ -144,3 +144,10 @@ The owner reported legacy Ultron and weather examples and a loop between pages f
   - `arithmetic`: `total=0.175 ms`, `llm_calls=0`, `verified=true`.
   - `file_roundtrip`: `total=22.96 ms`, `llm_calls=0`, `sha256_match=True`.
 - **Tests**: **34 passed in 7.53 s** (`test_intent_router`, `test_echo_tools`, `test_echo_planner`, `test_echo_resources`, `test_echo_settings`, `test_echo_actions`).
+
+## Master Build Mission (Stages 0–10) — 2026-12-25
+
+- See full summary in [ECHO_LITE_COMPLETION_REPORT.md](file:///d:/echo-lite/docs/ECHO_LITE_COMPLETION_REPORT.md) and TTS measurements in [TTS_BENCH.md](file:///d:/echo-lite/docs/TTS_BENCH.md).
+- **Stage 1 Live Playwright**: Chrome **PASS** (5/5 steps, `22.3 s`, watch URL `i_LwzRVP7bg`, 2 tabs, close tab, stale recovery). Edge **FAIL** (`TimeoutError` waiting for `/watch?` after click).
+- **Stage 2 TTS Benchmark**: SAPI offline **PASS** (`293.6 ms` short, `82.2 ms` medium); ElevenLabs Matilda **9,916.6 ms** (`294,288 bytes`, misses `< 2.5 s` Class F); cancel token **`p50=0.047 ms`, `p95=0.096 ms`** (`n=10`); `kokoro 0.9.4` weights cached (`models--hexgrad--Kokoro-82M`), init deferred.
+- **Stage 4–5**: Added [echo_context.py](file:///d:/echo-lite/src/ultron/server/echo_context.py) (permission-gated UIA `ScreenContext`, ordinal/label reference resolution, DND/mic-off-suppressed proactivity) and [echo_memory.py](file:///d:/echo-lite/src/ultron/server/echo_memory.py) (isolated SQLite prefs/reminders/facts/notes/task history with `_SECRET_RE` + `looks_secret()` blocking). Fixed ordinal matching bug (`"the third one"` matched bare `"one"`) and secret regex gap caught by unit tests.
