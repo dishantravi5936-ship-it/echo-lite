@@ -18,15 +18,16 @@ _APPS = {"chrome": "Chrome", "edge": "Edge", "notepad": "Notepad", "calculator":
 
 
 def _browser_job(action: str, query: str = "", browser: str | None = None) -> str:
-    from ultron.server import browser_control
+    from ultron.server import browser_control, echo_resources
     if echo_settings.get()["mode"] != "hybrid":
         return "Online browsing requires Hybrid mode. Say enable hybrid mode to continue."
     selected = browser or echo_settings.get()["browser"]
     if browser_control.installed_browser(selected) is None:
         return f"{selected.title()} is not installed."
-    import psutil
-    if (browser_control._worker is None or browser_control._worker._ctx is None) and psutil.virtual_memory().available < 1200 * 2**20:
-        return "Available memory is too low to start the controlled browser. Close an unused application and try again."
+    if browser_control._worker is None or browser_control._worker._ctx is None:
+        allowed, reason = echo_resources.can_admit("browser")
+        if not allowed:
+            return f"{reason} Close an unused application and try again."
     if browser:
         echo_settings.update(browser=selected)
 
@@ -316,6 +317,56 @@ def handle(conv: str, text: str, said: str, run_tool) -> str | None:
     if m := re.fullmatch(r"(?:enable |switch to |turn on )?(offline|hybrid)(?: mode)?", low):
         echo_settings.update(mode=m[1])
         return f"{m[1].title()} mode enabled."
+    if low in {"stop listening", "turn off microphone", "turn off the microphone", "mute microphone", "mute mic", "microphone off", "mic off"}:
+        echo_settings.update(mic_enabled=False)
+        return "Microphone is now off. Re-enable it in settings or HUD when you want voice input."
+    if low in {"start listening", "turn on microphone", "turn on the microphone", "unmute microphone", "unmute mic", "microphone on", "mic on"}:
+        echo_settings.update(mic_enabled=True)
+        return "Microphone is now on."
+    if low in {"be quiet", "do not disturb", "enable do not disturb", "turn on do not disturb", "quiet mode", "enable quiet mode"}:
+        echo_settings.update(dnd=True)
+        return "Do Not Disturb enabled. Text chat remains available."
+    if low in {"disable do not disturb", "turn off do not disturb", "exit quiet mode", "disable quiet mode", "end do not disturb"}:
+        echo_settings.update(dnd=False)
+        return "Do Not Disturb disabled."
+    if low in {"mute voice", "disable speaking", "turn off speech", "stop speaking mode"}:
+        echo_settings.update(speaking_enabled=False)
+        return "Spoken responses muted."
+    if low in {"unmute voice", "enable speaking", "turn on speech"}:
+        echo_settings.update(speaking_enabled=True)
+        return "Spoken responses enabled."
+    if low in {"system status", "resource status", "gpu status", "memory status", "ram status"}:
+        from ultron.server import echo_resources
+        snap = echo_resources.snapshot()
+        gpu_part = f" GPU: {snap['gpu_name']}, {snap['vram_used_mb']}/{snap['vram_total_mb']} MiB VRAM, {snap['gpu_util_percent']}% util." if snap["gpu_name"] else " GPU: not detected."
+        return f"RAM: {snap['ram_available_mb']} MiB free of {snap['ram_total_mb']} MiB ({snap['pressure_level']}).{gpu_part} Recommended backend: {snap['recommended_backend']}."
+    if m := re.fullmatch(r"create (?:a )?(?:test )?folder (?:called |named )?([\w .-]{1,80})", text, re.I):
+        folder_name = m[1].strip().strip(".")
+        if not folder_name:
+            return "Provide a valid folder name."
+        dest = (_WORKSPACE / folder_name).resolve()
+        if dest.parent != _WORKSPACE.resolve():
+            return "Choose a simple folder name inside the demo workspace."
+        dest.mkdir(parents=True, exist_ok=True)
+        return f"Created folder {dest.name} in the demo workspace."
+    if m := re.fullmatch(r"find (?:the )?file (.+)", text, re.I):
+        needle = m[1].strip().strip('"').casefold()
+        if not needle:
+            return "Tell me which filename to search for."
+        matches = []
+        for root in (_WORKSPACE, Path.home() / "Documents"):
+            if not root.exists():
+                continue
+            for item in root.rglob("*"):
+                if item.is_file() and needle in item.name.casefold():
+                    matches.append(str(item))
+                    if len(matches) >= 5:
+                        break
+            if len(matches) >= 5:
+                break
+        if not matches:
+            return f"No files matching {m[1].strip()} were found in the demo workspace or Documents."
+        return "Found: " + "; ".join(matches)
     # Whisper may omit the colon in a spoken "Ask Gemini ...".
     if m := re.fullmatch(r"(?:ask gemini(?: \(public\))?|public gemini)(?:\s*[:,-]\s*|\s+(?:to\s+)?)(.+)", text, re.I):
         return echo_settings.public_reason(m[1])

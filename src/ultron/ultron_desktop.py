@@ -757,6 +757,10 @@ class Ears:
             voice_id.ensure_model()  # reuse the cached owner-voice model
         while True:
             self.restart.clear()
+            if ECHO_LITE and not self._echo_mic_enabled():
+                self.app.set_state("paused")
+                time.sleep(0.5)
+                continue
             dev = pick_mic(self.app.s["mic"])
             try:
                 with sd.InputStream(
@@ -786,6 +790,30 @@ class Ears:
                 except Exception:
                     log.warning("Audio reset failed", exc_info=True)
 
+    def _echo_policy(self) -> tuple[bool, bool, bool]:
+        """Return (mic_enabled, wake_word_enabled, dnd) from shared ECHO settings."""
+        if not ECHO_LITE:
+            return True, True, False
+        now = time.monotonic()
+        cached = getattr(self, "_policy_cache", (0.0, (True, True, False)))
+        if now - cached[0] < 0.5:
+            return cached[1]
+        try:
+            from ultron.server import echo_settings
+            cfg = echo_settings.get()
+            policy = (
+                bool(cfg.get("mic_enabled", True)),
+                bool(cfg.get("wake_word_enabled", True)),
+                bool(cfg.get("dnd", False)),
+            )
+        except Exception:
+            policy = (True, True, False)
+        self._policy_cache = (now, policy)
+        return policy
+
+    def _echo_mic_enabled(self) -> bool:
+        return self._echo_policy()[0]
+
     def _loop(self, stream, wake, stt) -> None:
         s = self.app.s
         mouth = self.app.mouth
@@ -794,8 +822,14 @@ class Ears:
         # loudness bar, and Whisper hears nothing without it.
         pre: collections.deque = collections.deque(maxlen=5)
         while not self.restart.is_set():
+            mic_on, wake_on, dnd = self._echo_policy()
+            if ECHO_LITE and not mic_on:
+                # Exit InputStream so Windows physically releases the microphone handle.
+                pre.clear()
+                self.app.set_state("paused")
+                return
             chunk = stream.read(CHUNK)[0][:, 0]
-            if not s["listening"] or self.app.hud_listening:
+            if not s["listening"] or self.app.hud_listening or (ECHO_LITE and (dnd or not wake_on)):
                 pre.clear()
                 self.app.set_state("paused")
                 continue

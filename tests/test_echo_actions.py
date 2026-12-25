@@ -69,3 +69,31 @@ def test_mode_switch_uses_echo_settings(monkeypatch):
     assert saved["mode"] == "offline"
     assert echo_actions.handle("c1", "Enable hybrid mode", "", lambda *a: "") == "Hybrid mode enabled."
     assert saved["mode"] == "hybrid"
+
+
+def test_mic_dnd_and_speech_controls(monkeypatch):
+    saved = {}
+    monkeypatch.setattr(echo_settings, "update", lambda **kw: saved.update(kw) or saved)
+
+    assert "off" in echo_actions.handle("c1", "Stop listening", "", lambda *a: "").lower()
+    assert saved["mic_enabled"] is False
+    assert "on" in echo_actions.handle("c1", "Start listening", "", lambda *a: "").lower()
+    assert saved["mic_enabled"] is True
+    assert "do not disturb" in echo_actions.handle("c1", "Be quiet", "", lambda *a: "").lower()
+    assert saved["dnd"] is True
+    assert "disabled" in echo_actions.handle("c1", "Disable do not disturb", "", lambda *a: "").lower()
+    assert saved["dnd"] is False
+    assert "muted" in echo_actions.handle("c1", "Mute voice", "", lambda *a: "").lower()
+    assert saved["speaking_enabled"] is False
+    assert "enabled" in echo_actions.handle("c1", "Unmute voice", "", lambda *a: "").lower()
+    assert saved["speaking_enabled"] is True
+
+
+def test_create_folder_and_system_status(tmp_path, monkeypatch):
+    monkeypatch.setattr(echo_actions, "_WORKSPACE", tmp_path)
+    out = echo_actions.handle("c1", "Create folder cuda-demo", "", lambda *a: "")
+    assert "cuda-demo" in out
+    assert (tmp_path / "cuda-demo").is_dir()
+
+    status = echo_actions.handle("c1", "System status", "", lambda *a: "")
+    assert "RAM:" in status and "Recommended backend:" in status

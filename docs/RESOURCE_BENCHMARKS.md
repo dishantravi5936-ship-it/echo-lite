@@ -63,3 +63,24 @@ Ten consecutive live requests finished in one conversation using the final compi
 Final deterministic post-restart calls: arithmetic 0.04 s, preference storage 0.08 s, actual model identity 0.06 s; 4,529 MiB available RAM after the calls.
 
 Onboarding repair: the existing production HUD build and all 164 frontend tests passed using installed dependencies. The Edge regression also passed at 1280 × 720 and 400 × 460. It performs no inference or voice recording. The Ollama service was restored using the existing model directory, and its running-model list was empty after testing. Available system RAM varied from 4,745 MiB during troubleshooting to approximately 1,003 MiB after the browser tests. The tour does not require loading a language model.
+
+## CUDA qualification & sprint benchmarks — 2026-12-25
+
+- **Hardware**: Windows 11, 15.23 GiB RAM, NVIDIA GeForce RTX 3050 6GB Laptop GPU (driver `591.80`, 6,144 MiB VRAM, 6,001 MiB free idle).
+- **Per-backend CUDA status** (measured directly, not assumed from toolkit version):
+  - **Ollama `0.40.16` (`llamacpp` runner)**: **100% GPU offload verified** (`qwen3.5:4b`, 3.1 GB resident in VRAM).
+  - **PyTorch `2.13.0+cpu`**: `cuda=False` (CPU-only wheel).
+  - **CTranslate2 `4.7.1` / Faster-Whisper `1.2.1`**: reports `cuda_devices=1`, **but `cublas64_12.dll` is absent**, so Whisper remains recommended on `cpu/int8`.
+  - **ONNX Runtime `1.23.2`**: `['AzureExecutionProvider', 'CPUExecutionProvider']`.
+  - **OCR libraries** (`easyocr`, `pytesseract`, `rapidocr_onnxruntime`): not installed; screen perception uses native Windows UI Automation + opt-in local Qwen vision.
+
+| Backend / Test | Cold / Warm | Total (s) | TTFT (s) | Tokens | tok/s | Peak VRAM | Peak GPU Util | RAM Avail After |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Ollama `qwen3.5:4b` `GPU_AUTO` (`num_ctx=2048`, `num_predict=64`, `temp=0`) | Cold | 15.88 | 13.06 | 30 | 31.5 | 3,681 MiB | 89% | 1,016 MiB |
+| Ollama `qwen3.5:4b` `GPU_AUTO` (`num_ctx=2048`, `num_predict=64`, `temp=0`) | Warm | 3.17 | 0.45 | 30 | 28.9 | 3,681 MiB | 95% | 855 MiB |
+| Ollama `qwen3.5:4b` `CPU_ONLY` (`num_gpu=0`) | Skipped | — | — | — | — | — | — | Guarded (<1,600 MiB free RAM) |
+| Gemini `gemini-3.1-flash-lite` health check (`/v1beta/models`) | Live | 0.69 | — | — | — | — | — | 42 models listed (HTTP 200) |
+| Gemini `gemini-3.1-flash-lite` public prompt | Live | 8.39 | — | — | — | — | — | HTTP 200, clean spoken English |
+| ElevenLabs `Matilda` (`XrExE9yKIg1WjnnlVkGX`, `eleven_flash_v2_5`) preview WAV | Live | 9.41 | — | — | — | — | — | 280,912 bytes WAV |
+
+Host RAM started at 1,696 MiB free (`87.3%` used by external processes). `echo_resources.py` enforces admission control (`1,800 MiB` cold / `1,024 MiB` warm / `600 MiB` critical / `1,200 MiB` browser / `2,100 MiB` vision) and prevents idle unloading while an inference is active.

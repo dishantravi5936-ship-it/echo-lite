@@ -105,8 +105,17 @@ def _elevenlabs_synthesize(
     model: str = "eleven_multilingual_v2",
     output_format: str = "mp3",
     speed: float = 1.0,
+    stability: float | None = None,
+    similarity_boost: float | None = None,
 ) -> bytes:
     """Call the ElevenLabs TTS API and return raw audio bytes."""
+    voice_settings: dict[str, float] = {}
+    if speed != 1.0:
+        voice_settings["speed"] = max(0.7, min(1.2, speed))
+    if stability is not None:
+        voice_settings["stability"] = max(0.0, min(1.0, float(stability)))
+    if similarity_boost is not None:
+        voice_settings["similarity_boost"] = max(0.0, min(1.0, float(similarity_boost)))
     return _request(
         httpx.post,
         f"/text-to-speech/{voice_id}",
@@ -116,12 +125,7 @@ def _elevenlabs_synthesize(
         json={
             "text": text,
             "model_id": model,
-            # ElevenLabs accepts speed in [0.7, 1.2]
-            **(
-                {"voice_settings": {"speed": max(0.7, min(1.2, speed))}}
-                if speed != 1.0
-                else {}
-            ),
+            **({"voice_settings": voice_settings} if voice_settings else {}),
         },
         timeout=12.0 if os.environ.get("ECHO_LITE") == "1" else 120.0,
     )
@@ -151,6 +155,8 @@ class ElevenLabsTTSBackend(TTSBackend):
         voice_id: str = "",
         speed: float = 1.0,
         output_format: str = "mp3",
+        stability: float | None = None,
+        similarity_boost: float | None = None,
     ) -> TTSResult:
         if not self._api_key:
             raise RuntimeError("ELEVENLABS_API_KEY not set")
@@ -167,6 +173,8 @@ class ElevenLabsTTSBackend(TTSBackend):
             model=self._model,
             output_format=fmt,
             speed=speed,
+            stability=stability,
+            similarity_boost=similarity_boost,
         )
         if fmt == "wav":
             audio = _pcm_to_wav(audio)

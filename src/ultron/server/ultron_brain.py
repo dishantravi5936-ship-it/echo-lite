@@ -2218,10 +2218,18 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
 
 
 class _EchoSettingsRequest(BaseModel):
-    mode: str
-    browser: str
-    voice_id: str
-    online_voice: bool = True
+    mode: str | None = None
+    browser: str | None = None
+    voice_id: str | None = None
+    online_voice: bool | None = None
+    voice_speed: float | None = None
+    voice_stability: float | None = None
+    voice_similarity: float | None = None
+    mic_enabled: bool | None = None
+    wake_word_enabled: bool | None = None
+    dnd: bool | None = None
+    speaking_enabled: bool | None = None
+    gemini_model: str | None = None
 
 
 _ECHO_CONTROL = {"stop_at": 0.0, "quit_at": 0.0}
@@ -2256,11 +2264,42 @@ def echo_set_settings(req: _EchoSettingsRequest, request: Request):
     _check(request, json_body=True)
     _local_only(request)
     from ultron.server import echo_settings
+    payload = {k: v for k, v in req.model_dump().items() if v is not None}
     try:
-        echo_settings.update(**req.model_dump())
+        echo_settings.update(**payload)
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     return echo_settings.status()
+
+
+@ultron_router.get("/v1/echo/resources")
+def echo_get_resources(request: Request):
+    _check(request)
+    _local_only(request)
+    from ultron.server import echo_resources
+    return {
+        **echo_resources.snapshot(),
+        "cuda": echo_resources.cuda_capabilities(),
+    }
+
+
+@ultron_router.get("/v1/echo/gemini-health")
+def echo_gemini_health(request: Request):
+    _check(request)
+    _local_only(request)
+    from ultron.server import echo_settings
+    return echo_settings.gemini_health()
+
+
+@ultron_router.get("/v1/echo/voices")
+def echo_list_voices(request: Request, gender: str = "", force: bool = False):
+    _check(request)
+    _local_only(request)
+    from ultron.server import echo_settings
+    try:
+        return {"voices": echo_settings.list_elevenlabs_voices(force=force, gender=gender)}
+    except Exception:
+        raise HTTPException(503, "Could not fetch ElevenLabs voices. Check your connection and API key.") from None
 
 
 @ultron_router.post("/v1/echo/voice-preview")
@@ -2286,6 +2325,9 @@ def ultron_speak(req: _SpeakRequest, request: Request) -> Response:
 
     if os.environ.get("ECHO_LITE") == "1":
         from ultron.server import echo_settings
+        cfg = echo_settings.get()
+        if not cfg.get("speaking_enabled", True) or cfg.get("dnd", False):
+            return Response(status_code=204, headers={"Cache-Control": "no-store", "X-ECHO-Speech-Provider": "muted"})
         audio = echo_settings.online_speech(req.text)
         provider = "elevenlabs"
         if audio is None:
