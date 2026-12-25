@@ -214,3 +214,46 @@ def test_browser_identity_distinguishes_browser_profile_tab():
     assert "echo-edge-profile" in ident["profile"]
     assert ident["tab_index"] == 2 and ident["tab_count"] == 2
     assert ident["url"] == "https://www.youtube.com/"
+
+
+def test_kokoro_synthesize_stream_chunks_and_cancels():
+    import numpy as np
+    from ultron.speech.kokoro_tts import KokoroTTSBackend
+
+    backend = KokoroTTSBackend(device="cpu")
+    segments = [
+        ("gs1", "ps1", np.full(240, 0.25, dtype=np.float32)),
+        ("gs2", "ps2", np.full(240, -0.25, dtype=np.float32)),
+        ("gs3", "ps3", np.full(240, 0.5, dtype=np.float32)),
+    ]
+    backend._pipelines["a"] = lambda _text, voice, speed: iter(segments)
+
+    chunks = list(backend.synthesize_stream("One. Two. Three.", voice_id="af_heart"))
+    assert len(chunks) == 3
+    assert all(len(c) == 480 for c in chunks)  # 240 int16 samples * 2 bytes
+
+    cancel = threading.Event()
+    got = []
+    for c in backend.synthesize_stream("One. Two. Three.", voice_id="af_heart", cancel_event=cancel):
+        got.append(c)
+        cancel.set()
+    assert len(got) == 1
+
+
+def test_tool_result_error_code_and_cancel_event():
+    cancel = threading.Event()
+    cancel.set()
+    r_cancel = echo_tools.execute("arithmetic", {"left": 1, "op": "plus", "right": 2}, cancel_event=cancel)
+    assert not r_cancel.ok and r_cancel.error_code == "cancelled"
+
+    r_unreg = echo_tools.execute("nonexistent_tool", {})
+    assert not r_unreg.ok and r_unreg.error_code == "unregistered_tool"
+
+    r_val = echo_tools.execute("arithmetic", {"left": 1, "op": "pow", "right": 2})
+    assert not r_val.ok and r_val.error_code == "validation_error"
+
+    r_shell = echo_tools.execute("open_app", {"name": "powershell"})
+    assert not r_shell.ok and r_shell.error_code == "guardian_blocked_shell"
+
+    r_del = echo_tools.execute("delete_guard", {"target": "x.txt"})
+    assert not r_del.ok and r_del.error_code == "approval_required"

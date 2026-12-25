@@ -41,6 +41,7 @@ class ToolResult(BaseModel):
     output: str
     verified: bool
     verification_detail: str = ""
+    error_code: str = ""
     llm_calls: int = 0
     duration_ms: int = 0
     data: dict[str, Any] = Field(default_factory=dict)
@@ -542,12 +543,23 @@ def execute(
     runner: Callable | None = None,
     conv: str = "",
     said: str = "",
+    cancel_event: Any = None,
 ) -> ToolResult:
     """Validate arguments strictly with Pydantic, enforce Guardian gates, execute, and verify post-conditions."""
     from ultron import owner_lock
     from ultron.server.ultron_safety import redact
 
     t0 = time.perf_counter()
+    if cancel_event is not None and cancel_event.is_set():
+        return ToolResult(
+            tool=name,
+            ok=False,
+            output="Cancelled before execution.",
+            verified=True,
+            verification_detail="cancelled",
+            error_code="cancelled",
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+        )
     tool = _REGISTRY.get(name)
     if tool is None:
         return ToolResult(
@@ -556,6 +568,7 @@ def execute(
             output=f"Unknown typed tool: {name}.",
             verified=False,
             verification_detail="unregistered_tool",
+            error_code="unregistered_tool",
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )
     if not isinstance(raw_args, dict):
@@ -565,6 +578,7 @@ def execute(
             output=f"Invalid arguments for {name}.",
             verified=False,
             verification_detail="validation_error:not_dict",
+            error_code="validation_error",
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )
     if not owner_lock.allowed(name):
@@ -574,6 +588,7 @@ def execute(
             output="Owner lock is on: only you can run this action.",
             verified=True,
             verification_detail="owner_lock_denied",
+            error_code="permission_denied",
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )
     try:
@@ -585,6 +600,7 @@ def execute(
             output=f"Invalid arguments for {name}.",
             verified=False,
             verification_detail=f"validation_error:{exc.error_count()}",
+            error_code="validation_error",
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )
     if tool.risk in {"sensitive", "destructive"} and not approved:
@@ -594,6 +610,7 @@ def execute(
             output=f"Action '{name}' requires explicit owner confirmation. No changes were made.",
             verified=True,
             verification_detail="approval_required",
+            error_code="approval_required",
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )
     ok, output, verified, detail, data = tool.handler(
@@ -603,12 +620,21 @@ def execute(
         conv=conv,
         said=said,
     )
+    err_code = ""
+    if not ok:
+        if detail in {"approval_required", "secret_blocked", "guardian_blocked_shell", "owner_lock_denied"}:
+            err_code = detail
+        elif detail in {"not_found", "src_missing", "dst_exists", "unsupported_suffix", "url_rejected", "path rejected"}:
+            err_code = detail
+        else:
+            err_code = "execution_failed"
     return ToolResult(
         tool=name,
         ok=ok,
         output=redact(output),
         verified=verified,
         verification_detail=detail,
+        error_code=err_code,
         llm_calls=0,
         duration_ms=int((time.perf_counter() - t0) * 1000),
         data=data,

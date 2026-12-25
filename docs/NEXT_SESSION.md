@@ -6,7 +6,7 @@ Last updated: **2026-12-25** (Milestone 2 complete)
 
 - **Repository**: `D:\echo-lite` (`D:\echo` is separate, read-only, untouched at `d4a1d45`)
 - **Branch**: `echo-lite-development`
-- **Base commit**: `c99fef8` (M1 core integration; M2 commit sits immediately on top, not pushed)
+- **Base commit**: `c99fef8` (M1 core integration); M2 commits `39e3524` + follow-up `M2: voice performance and browser reliability` sit on top (not pushed)
 - **Isolated runtime config**: `D:\echo-lite-config` (never commit secrets or runtime DBs)
 - **Pre-existing dirty files preserved (not staged)**: `configure-cloud.cmd` (LF/CRLF warning only), `frontend/tsconfig.tsbuildinfo`
 
@@ -30,7 +30,15 @@ Last updated: **2026-12-25** (Milestone 2 complete)
 - **Edge YouTube pre-roll ad playback**: click-to-watch & URL/title verify pass cleanly, and ECHO honestly reports `"Playback is not verified"` while a pre-roll ad is playing.
 - **Google fresh-tab `/search` redirect**: automated fresh Google tab redirected off `/search`; ECHO reports `ok=False` honestly (no anti-bot bypass attempted).
 - **Remaining non-registry wrappers**: `visual_window`, `click_control`, `write_ai_intro`, `write_draft`, `save_draft`.
-- **Owner physical checks (`OWNER TEST REQUIRED`)**: Matilda streaming audio listening, audible barge-in/cancel cutoff, physical mic handle release on `"Hey ECHO, stop listening"`, taskbar transparent ECHO orb appearance, updated HUD Settings drawer walkthrough, and 1-hour ambient wake-word test.
+- **Owner physical checks (`OWNER TEST REQUIRED`)**:
+  - [ ] Matilda voice is audible (Hybrid preview & spoken public answer).
+  - [ ] Kokoro voice is audible (**BLOCKED** until owner approves downloading ~327 MB `Kokoro-82M` weights).
+  - [ ] Hey ECHO wake word activates.
+  - [ ] Stop listening releases the microphone.
+  - [ ] DND prevents interruptions.
+  - [ ] Speaking can be switched off.
+  - [ ] Speech interruption works during playback.
+  - [ ] Settings persist after restart.
 - **Optional blocked tests (unchanged)**: 4 `TestGemmaCppLive` (Kaggle weights), 50 `openjarvis_rust` (optional Rust extension absent per `AGENTS.md`).
 
 ## 4. Recommended Next Milestone — Milestone 3: Physical Qualification & Polish

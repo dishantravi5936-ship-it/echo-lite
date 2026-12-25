@@ -302,6 +302,28 @@ class KokoroTTSBackend(TTSBackend):
             metadata={"backend": "kokoro", "lang_code": lang_code},
         )
 
+    def synthesize_stream(
+        self,
+        text: str,
+        *,
+        voice_id: str = _DEFAULT_VOICE_ID,
+        speed: float = 1.0,
+        cancel_event: Any = None,
+    ):
+        """Yield raw 24 kHz 16-bit mono PCM chunks as each Kokoro segment finishes."""
+        import numpy as np
+
+        lang_code = self._lang_for_voice(voice_id)
+        with self._pipeline_lock:
+            pipeline = self._ensure_pipeline(lang_code)
+            for _, _, audio in pipeline(text, voice=voice_id, speed=speed):
+                if cancel_event is not None and cancel_event.is_set():
+                    return
+                arr = np.asarray(audio, dtype=np.float32)
+                pcm16 = (np.clip(arr, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                if pcm16:
+                    yield pcm16
+
     def available_voices(self) -> List[str]:
         # Curated subset of Kokoro v1.x voices. The full catalog is larger;
         # the list here covers the languages Ultron users most commonly

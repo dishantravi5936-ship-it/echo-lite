@@ -242,3 +242,19 @@ The owner reported legacy Ultron and weather examples and a loop between pages f
   - **Frontend Vitest (`frontend`, 32 files)**: **164 passed, 0 failed** (`7.34 s`); Vite production build **PASS** (`1.82 s`).
   - **Pre-existing non-ECHO blockers unchanged**: 4 `TestGemmaCppLive` (unconfigured optional Kaggle weights) and 50 `openjarvis_rust` (optional Rust extension absent per `AGENTS.md`).
 - **Owner tests still required (cannot be verified automatically)**: audible Matilda streaming playback, physical speaker barge-in/cancellation cutoff, physical Windows microphone handle release on `"Hey ECHO, stop listening"`, taskbar transparent ECHO orb appearance, HUD Settings drawer visual walkthrough, and 1-hour ambient wake-word test.
+
+### M2 Final Completion Check (`39e3524` + incremental follow-up) — 2026-12-25
+- Added `KokoroTTSBackend.synthesize_stream()` (`pcm_s16le_24000_mono` per segment + `cancel_event`, unit-tested; offline weights still **BLOCKED** by 0-byte `.incomplete` blob).
+- Added `ToolResult.error_code` error taxonomy (`cancelled`, `unregistered_tool`, `validation_error`, `permission_denied`, `approval_required`, `secret_blocked`, `guardian_blocked_shell`, etc.) and pre-execution `cancel_event` to `echo_tools.execute()`.
+- Real `uvicorn` HTTP chunked PCM streaming proof on `POST /v1/ultron/speak/stream`: `status=200`, `provider=elevenlabs-stream`, `first_chunk_ms=6590.5 < total_ms=6898.3` (`16` chunks, `62,416` bytes, **`first_before_total=true`**). One transient upstream stall (`16.2 s`, 0 chunks) was also observed, confirming SAPI fallback remains essential.
+- Re-ran all 23 ECHO, M2, and aligned upstream test suites: **155 passed, 1 skipped, 0 failed** (`11.66 s`).
+
+### Physical Owner Qualification Checklist (Pending Owner Confirmation)
+- [ ] **Matilda voice is audible** (Hybrid mode preview & spoken public answer).
+- [ ] **Kokoro voice is audible** (**BLOCKED** until owner approves downloading ~327 MB `Kokoro-82M` weights).
+- [ ] **Hey ECHO wake word activates** from ambient room distance.
+- [ ] **Stop listening releases the microphone** (Windows privacy indicator clears).
+- [ ] **DND prevents interruptions** (no wake activation or unsolicited speech).
+- [ ] **Speaking can be switched off** (text replies work silently; no browser fallback speech).
+- [ ] **Speech interruption works during playback** (HUD Stop or spoken `"Stop"` cuts audio immediately).
+- [ ] **Settings persist after restart** (`mode`, `browser`, `voice_id`, `mic_enabled`, `dnd`, `speaking_enabled`).

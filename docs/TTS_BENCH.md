@@ -26,6 +26,8 @@ Measured on Windows 11 (`10.0.26200`), Python `3.12.16`, RTX 3050 6GB Laptop GPU
 ## 3. Streaming vs. Chunked vs. Full-File Distinction
 - **Windows SAPI**: **full-file local WAV** (no synthesis streaming; fast enough locally at `73.6–147.4 ms` warm / `791.3 ms` cold).
 - **ElevenLabs `/v1/text-to-speech/{voice_id}/stream` (`POST /v1/ultron/speak/stream`)**: **true synthesis + chunked HTTP PCM streaming** (`4,096`-byte `pcm_s16le_24000_mono` chunks). Desktop `Mouth._play_pcm_stream()` writes chunks directly to `sounddevice.RawOutputStream` as they arrive.
+  - Real `uvicorn` HTTP proof (`"ECHO Lite is ready."`): `status=200`, `provider=elevenlabs-stream`, **`first_chunk_ms=6590.5 < total_ms=6898.3`** (`16` chunks, `62,416` bytes, **`first_before_total=true`**). Note: cloud TTFA varies with upstream latency (`523.6–6,590.5 ms` observed; one transient `16.2 s` 0-chunk stall triggered the SAPI fallback path).
+- **Kokoro 0.9.4 (`KokoroTTSBackend.synthesize_stream`)**: **implemented & unit-tested** (yields `pcm_s16le_24000_mono` per segment, honors `cancel_event`), but live offline synthesis remains **BLOCKED** (0-byte `.incomplete` blob in HF cache).
 - **Browser HUD (`/v1/ultron/speak`)**: sentence-level delivery (each sentence fetched as complete WAV; HTTP 204 muted/DND now skips `playBrowser` fallback cleanly).
 
 ## 4. Resource Footprint
