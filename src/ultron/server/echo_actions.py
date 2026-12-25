@@ -1,24 +1,80 @@
-"""Deterministic desktop commands on the existing Windows and browser tools."""
+"""Deterministic desktop commands routed via IntentRouter, typed tools, planner, and context."""
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 import time
+from contextvars import ContextVar
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, quote_plus, urlparse
 from uuid import uuid4
 
 from ultron.core.paths import get_config_dir
-from ultron.server import echo_settings
+from ultron.server import echo_context, echo_planner, echo_settings, echo_tools
+from ultron.server.router import IntentRouter, RouteDecision
 
 _DOCUMENTS: dict[str, Path] = {}
 _WORKSPACE = get_config_dir() / "demo-workspace"
-_SITE = {"youtube": "https://www.youtube.com/", "google": "https://www.google.com/", "github": "https://github.com/", "wikipedia": "https://www.wikipedia.org/", "stackoverflow": "https://stackoverflow.com/"}
-_APPS = {"chrome": "Chrome", "edge": "Edge", "notepad": "Notepad", "calculator": "Calculator", "explorer": "Explorer", "file explorer": "Explorer", "vs code": "VS Code", "visual studio code": "VS Code", "vscode": "VS Code"}
+_SITE = {
+    "youtube": "https://www.youtube.com/",
+    "google": "https://www.google.com/",
+    "github": "https://github.com/",
+    "wikipedia": "https://www.wikipedia.org/",
+    "stackoverflow": "https://stackoverflow.com/",
+}
+_ROUTER = IntentRouter()
+_LAST_ROUTE: dict | None = None
+_ACTIVE_CONV: ContextVar[str] = ContextVar("echo_active_conv", default="")
+_ORDINAL_IDX = {"first": 0, "1st": 0, "second": 1, "2nd": 1, "third": 2, "3rd": 2}
+
+
+def last_route() -> dict | None:
+    """Return telemetry from the most recent IntentRouter decision (for tests/HUD)."""
+    return dict(_LAST_ROUTE) if _LAST_ROUTE is not None else None
+
+
+def _record_route(decision: RouteDecision, intent: str) -> None:
+    global _LAST_ROUTE
+    _LAST_ROUTE = {
+        "layer": decision.layer,
+        "intent": intent,
+        "tool": decision.tool_call.name if decision.tool_call else None,
+        "reason_code": decision.reason_code,
+        "latency_ms": decision.latency_ms,
+        "llm_calls": decision.llm_calls,
+    }
+
+
+def _extract_visible_results(page, youtube: bool) -> list[dict]:
+    items: list[dict] = []
+    if youtube:
+        links = page.locator('ytd-video-renderer a#video-title[href*="watch?v="]')
+        for i in range(min(links.count(), 5)):
+            item = links.nth(i)
+            title = (item.get_attribute("title") or item.inner_text()).strip()
+            href = item.get_attribute("href") or ""
+            if title:
+                url = f"https://www.youtube.com{href}" if href.startswith("/") else href
+                items.append({"index": len(items) + 1, "title": title[:120], "url": url})
+    else:
+        links = page.locator("div#search a:has(h3)")
+        for i in range(min(links.count(), 5)):
+            item = links.nth(i)
+            try:
+                title = item.locator("h3").first.inner_text().strip()
+                href = item.get_attribute("href") or ""
+            except Exception:
+                continue
+            if title and href.startswith(("http://", "https://")):
+                items.append({"index": len(items) + 1, "title": title[:120], "url": href})
+    return items
 
 
 def _browser_job(action: str, query: str = "", browser: str | None = None) -> str:
     from ultron.server import browser_control, echo_resources
+    conv = _ACTIVE_CONV.get()
     if echo_settings.get()["mode"] != "hybrid":
         return "Online browsing requires Hybrid mode. Say enable hybrid mode to continue."
     selected = browser or echo_settings.get()["browser"]
@@ -35,8 +91,6 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
         return host == "youtube.com" or host.endswith(".youtube.com")
 
     def playback_advances(page, video) -> None:
-        # Ads may start playing before the requested video. Wait for the actual
-        # media, then independently check that its playback position advances.
         page.wait_for_function(
             "() => {const v=document.querySelector('video'); return v && !v.paused && v.readyState >= 2 && !document.querySelector('#movie_player.ad-showing')}",
             timeout=12000,
@@ -80,19 +134,44 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
             target_page.bring_to_front()
             return f"Switched to tab: {(target_page.title() or target_page.url)[:60]}."
         if operation == "list_results":
-            if not youtube_host(host) or urlparse(page.url).path != "/results":
-                return "Search YouTube first to list visible results."
-            links = page.locator('ytd-video-renderer a#video-title[href*="watch?v="]')
-            found = []
-            for i in range(min(links.count(), 5)):
-                item = links.nth(i)
-                title = (item.get_attribute("title") or item.inner_text()).strip()
-                if title:
-                    found.append(f"{i + 1}. {title[:65]}")
-            return "YouTube results: " + " | ".join(found) if found else "No visible YouTube results found."
+            is_yt = youtube_host(host) and urlparse(page.url).path == "/results"
+            is_google = ("google." in host) and urlparse(page.url).path == "/search"
+            if not is_yt and not is_google:
+                return "Search YouTube or Google first to list visible results."
+            found = _extract_visible_results(page, youtube=is_yt)
+            if conv and found:
+                echo_context.get_context_store().record(conv, items=found, last_target=found[0])
+            label = "YouTube" if is_yt else "Search"
+            return (
+                f"{label} results: " + " | ".join(f"{it['index']}. {it['title'][:65]}" for it in found)
+                if found
+                else f"No visible {label} results found."
+            )
+        if operation == "first_result":
+            idx = _ORDINAL_IDX.get((query or "first").lower(), 0)
+            if conv:
+                ctx_items = echo_context.get_context_store().get_state(conv).get("items") or []
+                if 0 <= idx < len(ctx_items):
+                    it = ctx_items[idx]
+                    return f"Result {idx + 1}: {it['title']}" + (f" ({it['url']})" if it.get("url") else "")
+            is_yt = youtube_host(host) and urlparse(page.url).path == "/results"
+            is_google = ("google." in host) and urlparse(page.url).path == "/search"
+            if not is_yt and not is_google:
+                return "No search results are available yet. Search Google or YouTube first."
+            found = _extract_visible_results(page, youtube=is_yt)
+            if conv and found:
+                echo_context.get_context_store().record(conv, items=found, last_target=found[0])
+            if 0 <= idx < len(found):
+                it = found[idx]
+                return f"Result {idx + 1}: {it['title']}" + (f" ({it['url']})" if it.get("url") else "")
+            return "No matching visible search result was found."
         if operation in {"open", "google", "youtube", "search"}:
             youtube = operation == "youtube" or (operation == "search" and youtube_host(host))
-            url = query if operation == "open" else (f"https://www.youtube.com/results?search_query={quote_plus(query)}" if youtube else f"https://www.google.com/search?q={quote_plus(query)}")
+            url = query if operation == "open" else (
+                f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+                if youtube
+                else f"https://www.google.com/search?q={quote_plus(query)}"
+            )
             page.goto(url, wait_until="domcontentloaded", timeout=22000)
             page.bring_to_front()
             actual = urlparse(page.url)
@@ -107,11 +186,19 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
                     page.locator('ytd-video-renderer a#video-title[href*="watch?v="]').first.wait_for(state="visible", timeout=12000)
                 except Exception:
                     return f"Opened the YouTube search in {selected.title()}, but its results are not visible yet. Check the browser for a consent or network prompt."
+                found = _extract_visible_results(page, youtube=True)
+                if conv and found:
+                    echo_context.get_context_store().record(conv, items=found, last_target=found[0])
                 return f"YouTube results for {query} are visible in {selected.title()}. Choose a result by number or title."
+            if actual.path != "/search":
+                return f"{selected.title()} did not reach Google search results (path: {actual.path or '/'}). Check the visible browser for a consent or verification page."
+            found = _extract_visible_results(page, youtube=False)
+            if conv and found:
+                echo_context.get_context_store().record(conv, items=found, last_target=found[0])
             return f"Google search for {query} is open in {selected.title()}."
         if operation == "play":
             if not youtube_host(host) or urlparse(page.url).path != "/results":
-                if query in {"first", "first video", "first result", "second", "second video", "second result"}:
+                if query in {"first", "first video", "first result", "second", "second video", "second result", "third", "third video", "third result"}:
                     return "Search YouTube first, then select a visible result."
                 page.goto(f"https://www.youtube.com/results?search_query={quote_plus(query)}", wait_until="domcontentloaded", timeout=22000)
                 page.locator('ytd-video-renderer a#video-title[href*="watch?v="]').first.wait_for(state="visible", timeout=12000)
@@ -129,6 +216,8 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
                 chosen = candidates[0]
             elif query in ("second", "second video", "second result", "second youtube video", "2nd", "2nd video", "2nd result") and len(candidates) > 1:
                 chosen = candidates[1]
+            elif query in ("third", "third video", "third result", "third youtube video", "3rd", "3rd video", "3rd result") and len(candidates) > 2:
+                chosen = candidates[2]
             else:
                 matches = [item for item in candidates if query.casefold() == item[0].casefold() or query.casefold() in item[0].casefold()]
                 if len(matches) != 1:
@@ -139,6 +228,8 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
             page.wait_for_url(re.compile(r"https://(?:www\.)?youtube\.com/watch\?"), timeout=15000)
             if parse_qs(urlparse(page.url).query).get("v") != parse_qs(urlparse(href).query).get("v"):
                 return "The actual video differs from the selected result. Please check the browser."
+            if conv:
+                echo_context.get_context_store().record(conv, last_target={"title": title, "url": page.url})
             video = page.locator("video").first
             try:
                 video.wait_for(state="attached", timeout=12000)
@@ -181,8 +272,6 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
                 raise
             previous_host = getattr(worker, "_echo_last_host", "")
             worker.close_browser()
-            # Reopen explicit navigation once if the user closed the controlled
-            # target. Never replay a click or a playback command on a new page.
             if action in {"open", "google", "youtube", "search", "tab"}:
                 return work(worker, "youtube" if action == "search" and youtube_host(previous_host) else action)
             return "The controlled browser was closed. Open or search YouTube again."
@@ -193,10 +282,10 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
         return f"{selected.title()} operation could not be verified ({type(exc).__name__}). Check the visible browser and network."
 
 
-def observe_window(read_text: bool = False) -> str:
+def observe_window(read_text: bool = False, conv: str = "") -> str:
     """Read only the active visible window, excluding other tabs and password fields."""
     from ultron.server import desktop_control as desktop
-    from ultron.server.ultron_safety import redact, looks_secret
+    from ultron.server.ultron_safety import looks_secret, redact
     import uiautomation as auto
 
     with auto.UIAutomationInitializerInThread():
@@ -205,9 +294,22 @@ def observe_window(read_text: bool = False) -> str:
             return "I cannot find an active desktop window."
         title = redact(win.Name or "Untitled window")
         controls = [entry for entry in desktop._snapshot(win, fresh=True) if not entry.password]
-        names = list(dict.fromkeys(redact(entry.name) for entry in controls
+        names = list(dict.fromkeys(
+            redact(entry.name) for entry in controls
             if entry.name and not looks_secret(entry.name)
-            and entry.type in {"Button", "MenuItem", "Hyperlink", "ComboBox"}))[:35 if title.casefold() == "calculator" else 20]
+            and entry.type in {"Button", "MenuItem", "Hyperlink", "ComboBox"}
+        ))[:35 if title.casefold() == "calculator" else 20]
+        if conv:
+            echo_context.get_context_store().record(
+                conv,
+                last_screen=echo_context.ScreenContext(
+                    active_app=title.split(" - ")[-1].strip() if " - " in title else title,
+                    window_title=title,
+                    controls=names,
+                    confidence=0.9 if names else 0.5,
+                    source="uia",
+                ),
+            )
         result = f"Active-window observation: {title}."
         if names:
             result += " Visible controls: " + ", ".join(names) + "."
@@ -215,8 +317,6 @@ def observe_window(read_text: bool = False) -> str:
             result += " " + value + "."
         if not read_text:
             return result if names else result + " Windows did not expose named visible controls."
-        # Browser accessibility exposes element labels, and Notepad exposes the
-        # selected document as a TextPattern. Never traverse inactive tab text.
         bounds = win.BoundingRectangle
         documents = []
         for n, (control, _) in enumerate(auto.WalkControl(win, maxDepth=12)):
@@ -251,43 +351,58 @@ def observe_window(read_text: bool = False) -> str:
 
 def visual_window() -> str:
     """Opt-in, local image interpretation of just the active, visible window."""
-    import os
     import base64
     import ctypes
     import ctypes.wintypes as wintypes
     import io
     import httpx
-    import psutil
     import uiautomation as auto
     from PIL import ImageGrab
-    from ultron.server import desktop_control as desktop, ultron_brain
+    from ultron.server import desktop_control as desktop, echo_resources, ultron_brain
     from ultron.server.ultron_safety import redact
-    if os.environ.get("ECHO_QUALIFIED_VISION") != "1" or psutil.virtual_memory().available < 2100 * 2**20:
-        return "Local image interpretation requires more available memory. " + observe_window()
+
+    if os.environ.get("ECHO_QUALIFIED_VISION") != "1":
+        return "Local image interpretation is disabled. " + observe_window()
+    allowed, reason = echo_resources.can_admit("vision")
+    if not allowed:
+        return f"{reason} " + observe_window()
     if not ultron_brain._LOCAL_INFERENCE_LOCK.acquire(blocking=False):
         return "A local inference is already running. " + observe_window()
     try:
-        with auto.UIAutomationInitializerInThread():
-            win = desktop._window("")
-            if win is None or not desktop.focus(win.NativeWindowHandle):
-                return "I couldn't isolate a visible active window."
-            if any(control.password for control in desktop._snapshot(win, fresh=True)):
-                return "A password field is visible, so I will use only accessibility information."
-            rect = wintypes.RECT()
-            if not ctypes.windll.user32.GetWindowRect(win.NativeWindowHandle, ctypes.byref(rect)):
-                return "Could not determine the active window capture area."
-            title = redact(win.Name or "Untitled window")
-            image = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True)
-        image.thumbnail((768, 768))
-        encoded = io.BytesIO()
-        image.convert("RGB").save(encoded, format="JPEG", quality=75)
-        with httpx.Client(timeout=75, trust_env=False) as client:
-            response = client.post("http://127.0.0.1:11434/api/chat", json={
-                "model": ultron_brain.LOCAL_MODEL, "messages": [{"role": "user", "content": "Describe just this window and its visible controls briefly. Do not reproduce secret or credential data.", "images": [base64.b64encode(encoded.getvalue()).decode()]}],
-                "stream": False, "think": False, "keep_alive": 0, "options": {"num_ctx": 2048, "num_predict": 150}})
-            response.raise_for_status()
-        description = redact(response.json().get("message", {}).get("content", "").strip())
-        return f"Active-window local image observation: {title}. {description or 'The model returned no description.'}"
+        with echo_resources.vram_slot("vision") as got_slot:
+            if not got_slot:
+                return "GPU VRAM is currently busy with another model. " + observe_window()
+            with echo_resources.track_inference(ultron_brain.LOCAL_MODEL):
+                with auto.UIAutomationInitializerInThread():
+                    win = desktop._window("")
+                    if win is None or not desktop.focus(win.NativeWindowHandle):
+                        return "I couldn't isolate a visible active window."
+                    if any(control.password for control in desktop._snapshot(win, fresh=True)):
+                        return "A password field is visible, so I will use only accessibility information."
+                    rect = wintypes.RECT()
+                    if not ctypes.windll.user32.GetWindowRect(win.NativeWindowHandle, ctypes.byref(rect)):
+                        return "Could not determine the active window capture area."
+                    title = redact(win.Name or "Untitled window")
+                    image = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True)
+                image.thumbnail((768, 768))
+                encoded = io.BytesIO()
+                image.convert("RGB").save(encoded, format="JPEG", quality=75)
+                with httpx.Client(timeout=75, trust_env=False) as client:
+                    response = client.post("http://127.0.0.1:11434/api/chat", json={
+                        "model": ultron_brain.LOCAL_MODEL,
+                        "messages": [{
+                            "role": "user",
+                            "content": "Describe just this window and its visible controls briefly. Do not reproduce secret or credential data.",
+                            "images": [base64.b64encode(encoded.getvalue()).decode()],
+                        }],
+                        "stream": False,
+                        "think": False,
+                        "keep_alive": 0,
+                        "options": {"num_ctx": 2048, "num_predict": 150},
+                    })
+                    response.raise_for_status()
+                description = redact(response.json().get("message", {}).get("content", "").strip())
+                return f"Active-window local image observation: {title}. {description or 'The model returned no description.'}"
     except Exception:
         return "Image interpretation was unavailable. " + observe_window()
     finally:
@@ -331,209 +446,318 @@ def _save(conv: str, filename: str) -> str:
         return "Use a simple filename inside the approved demo workspace."
     if not filename.lower().endswith(".txt"):
         filename += ".txt"
-    dest = (_WORKSPACE / filename).resolve()
-    if dest.parent != _WORKSPACE.resolve():
-        return "Choose a filename inside the approved demo workspace."
-    try:
-        with dest.open("x", encoding="utf-8") as file:
-            file.write(source.read_text(encoding="utf-8"))
-    except FileExistsError:
-        return "That filename already exists. Choose another name."
+    with echo_tools.workspace_scope(_WORKSPACE):
+        res = echo_tools.execute("write_file", {"filename": filename, "content": source.read_text(encoding="utf-8")})
+    if not res.ok:
+        return res.output
+    dest = Path(res.data["path"])
     _DOCUMENTS[conv] = dest
     return _open_document(dest) + f" Saved at {dest}."
 
 
-def handle(conv: str, text: str, said: str, run_tool) -> str | None:
-    """Handle explicit, bounded commands before asking the local model to plan."""
-    text = text.strip().rstrip(".?!")
-    low = text.casefold()
-    if m := re.fullmatch(r"(?:enable |switch to |turn on )?(offline|hybrid)(?: mode)?", low):
-        echo_settings.update(mode=m[1])
-        return f"{m[1].title()} mode enabled."
-    if low in {"stop listening", "turn off microphone", "turn off the microphone", "mute microphone", "mute mic", "microphone off", "mic off"}:
-        echo_settings.update(mic_enabled=False)
-        return "Microphone is now off. Re-enable it in settings or HUD when you want voice input."
-    if low in {"start listening", "turn on microphone", "turn on the microphone", "unmute microphone", "unmute mic", "microphone on", "mic on"}:
-        echo_settings.update(mic_enabled=True)
-        return "Microphone is now on."
-    if low in {"be quiet", "do not disturb", "enable do not disturb", "turn on do not disturb", "quiet mode", "enable quiet mode"}:
-        echo_settings.update(dnd=True)
-        return "Do Not Disturb enabled. Text chat remains available."
-    if low in {"disable do not disturb", "turn off do not disturb", "exit quiet mode", "disable quiet mode", "end do not disturb"}:
-        echo_settings.update(dnd=False)
-        return "Do Not Disturb disabled."
-    if low in {"mute voice", "disable speaking", "turn off speech", "stop speaking mode"}:
-        echo_settings.update(speaking_enabled=False)
-        return "Spoken responses muted."
-    if low in {"unmute voice", "enable speaking", "turn on speech"}:
-        echo_settings.update(speaking_enabled=True)
-        return "Spoken responses enabled."
-    if low in {"system status", "resource status", "gpu status", "memory status", "ram status"}:
-        from ultron.server import echo_resources
-        snap = echo_resources.snapshot()
-        gpu_part = f" GPU: {snap['gpu_name']}, {snap['vram_used_mb']}/{snap['vram_total_mb']} MiB VRAM, {snap['gpu_util_percent']}% util." if snap["gpu_name"] else " GPU: not detected."
-        return f"RAM: {snap['ram_available_mb']} MiB free of {snap['ram_total_mb']} MiB ({snap['pressure_level']}).{gpu_part} Recommended backend: {snap['recommended_backend']}."
-    if m := re.fullmatch(r"create (?:a )?(?:test )?folder (?:called |named )?([\w .-]{1,80})", text, re.I):
-        folder_name = m[1].strip().strip(".")
-        if not folder_name:
-            return "Provide a valid folder name."
-        dest = (_WORKSPACE / folder_name).resolve()
-        if dest.parent != _WORKSPACE.resolve():
-            return "Choose a simple folder name inside the demo workspace."
-        dest.mkdir(parents=True, exist_ok=True)
-        return f"Created folder {dest.name} in the demo workspace."
-    if m := re.fullmatch(r"find (?:the )?file (.+)", text, re.I):
-        needle = m[1].strip().strip('"').casefold()
-        if not needle:
-            return "Tell me which filename to search for."
-        matches = []
-        for root in (_WORKSPACE, Path.home() / "Documents"):
-            if not root.exists():
-                continue
-            for item in root.rglob("*"):
-                if item.is_file() and needle in item.name.casefold():
-                    matches.append(str(item))
-                    if len(matches) >= 5:
-                        break
-            if len(matches) >= 5:
-                break
-        if not matches:
-            return f"No files matching {m[1].strip()} were found in the demo workspace or Documents."
-        return "Found: " + "; ".join(matches)
-    if m := re.fullmatch(r"read (?:the )?file ([\w .-]{1,100})", text, re.I):
-        from ultron.server.ultron_safety import looks_secret, redact
-        target_file = (_WORKSPACE / m[1].strip()).resolve()
-        if target_file.parent != _WORKSPACE.resolve() or not target_file.is_file():
-            return f"File {m[1].strip()} was not found in the demo workspace."
-        if target_file.suffix.lower() not in {".txt", ".md", ".json", ".csv", ".log"}:
-            return "Only plain text files (.txt, .md, .json, .csv, .log) can be read directly."
-        content = target_file.read_text(encoding="utf-8", errors="replace")[:1500].strip()
-        if not content:
-            return f"{target_file.name} is empty."
-        if looks_secret(content):
-            return f"{target_file.name} may contain sensitive data, so I did not display it."
-        return f"Contents of {target_file.name}: {redact(content)}"
-    if m := re.fullmatch(r"rename (?:the )?file ([\w .-]{1,100}) to ([\w .-]{1,100})", text, re.I):
-        src = (_WORKSPACE / m[1].strip()).resolve()
-        dst = (_WORKSPACE / m[2].strip()).resolve()
-        if src.parent != _WORKSPACE.resolve() or dst.parent != _WORKSPACE.resolve():
-            return "Rename is restricted to simple filenames inside the demo workspace."
-        if not src.is_file():
-            return f"File {m[1].strip()} was not found in the demo workspace."
-        if dst.exists():
-            return f"{dst.name} already exists. Choose a different name."
-        src.rename(dst)
-        return f"Renamed {src.name} to {dst.name}."
-    if m := re.fullmatch(r"move (?:the )?file ([\w .-]{1,100}) to (?:folder )?([\w .-]{1,80})", text, re.I):
-        src = (_WORKSPACE / m[1].strip()).resolve()
-        folder = (_WORKSPACE / m[2].strip()).resolve()
-        if src.parent != _WORKSPACE.resolve() or folder.parent != _WORKSPACE.resolve():
-            return "Move is restricted to the demo workspace."
-        if not src.is_file():
-            return f"File {m[1].strip()} was not found in the demo workspace."
-        folder.mkdir(parents=True, exist_ok=True)
-        dst = folder / src.name
-        if dst.exists():
-            return f"{dst.name} already exists in {folder.name}."
-        src.rename(dst)
-        return f"Moved {src.name} to {folder.name}."
-    if re.match(r"^(?:delete|remove)\s+(?:the\s+)?(?:file|folder)\s+", low):
-        return "Deleting files or folders requires explicit owner confirmation. No changes were made."
-    if low in {"list tabs", "list open tabs", "show tabs", "which tabs are open"}:
-        return _browser_job("list_tabs")
-    if low in {"next tab", "switch to next tab"}:
-        return _browser_job("switch_tab", "next")
-    if m := re.fullmatch(r"switch (?:to )?tab (\d+)", low):
-        return _browser_job("switch_tab", m[1])
-    if low in {"list youtube results", "read youtube results", "list search results", "read search results"}:
-        return _browser_job("list_results")
-    # Whisper may omit the colon in a spoken "Ask Gemini ...".
-    if m := re.fullmatch(r"(?:ask gemini(?: \(public\))?|public gemini)(?:\s*[:,-]\s*|\s+(?:to\s+)?)(.+)", text, re.I):
-        return echo_settings.public_reason(m[1])
-    if low in {"what can you do", "what are your capabilities", "who are you"}:
-        return "I'm ECHO. I can answer questions locally, open applications, create approved text documents, browse and control YouTube in Hybrid mode, read visible controls in the active window, set reminders and remember preferences."
-    if re.fullmatch(r"(?:which|what) model (?:are you using|do you use|is running|are you|is this)", low):
+def _wrap_result(tool: str, output: str, ok: bool = True, verified: bool = True, detail: str = "routed_handler", duration_ms: int = 0) -> echo_tools.ToolResult:
+    from ultron.server.ultron_safety import redact
+    return echo_tools.ToolResult(
+        tool=tool,
+        ok=ok,
+        output=redact(output),
+        verified=verified,
+        verification_detail=detail,
+        llm_calls=0,
+        duration_ms=duration_ms,
+    )
+
+
+def _execute_tool_call(conv: str, tool_name: str, args: dict, said: str, run_tool) -> echo_tools.ToolResult:
+    from ultron.server import browser_control
+
+    t0 = time.perf_counter()
+    # Registered Pydantic typed tools execute directly through echo_tools with Guardian gates.
+    if tool_name in {
+        "set_mode", "set_mic", "set_dnd", "set_speaking",
+        "create_folder", "read_file", "rename_file", "move_file", "find_file",
+        "arithmetic", "system_status", "cancel_task", "delete_guard",
+    }:
+        with echo_tools.workspace_scope(_WORKSPACE):
+            return echo_tools.execute(tool_name, args)
+
+    if tool_name == "browser_search":
+        site = args.get("site", "search")
+        query = str(args.get("query", ""))
+        browser = str(args.get("browser", "")).lower()
+        if browser in {"chrome", "edge"}:
+            echo_settings.update(browser=browser)
+        # Preserve direct _browser_job patchability while validating through BrowserSearchArgs.
+        try:
+            validated = echo_tools.BrowserSearchArgs.model_validate({"browser": browser, "site": site, "query": query})
+        except Exception:
+            return _wrap_result(tool_name, "Invalid browser search arguments.", ok=False, verified=False, detail="validation_error")
+        out = _browser_job(validated.site, validated.query, validated.browser or None)
+        ok = (
+            "requires Hybrid mode" not in out
+            and "is not installed" not in out
+            and "could not be verified" not in out
+            and "too low" not in out
+            and "did not reach" not in out
+            and "results are not visible yet" not in out
+        )
+        return _wrap_result(tool_name, out, ok=ok, verified=ok, detail=f"browser={validated.browser or 'default'},site={validated.site}", duration_ms=int((time.perf_counter() - t0) * 1000))
+
+    if tool_name == "open_url":
+        raw_url = str(args.get("url", ""))
+        safe_url = echo_tools._validate_public_url(raw_url)
+        if safe_url is None:
+            return _wrap_result(tool_name, "Please provide a public web address.", ok=False, verified=True, detail="url_rejected")
+        browser = str(args.get("browser", "")).lower() or None
+        out = _browser_job("open", safe_url, browser)
+        ok = "requires Hybrid mode" not in out and "could not be verified" not in out and "too low" not in out
+        return _wrap_result(tool_name, out, ok=ok, verified=ok, detail="public_url_validated", duration_ms=int((time.perf_counter() - t0) * 1000))
+
+    if tool_name == "list_tabs":
+        return _wrap_result(tool_name, _browser_job("list_tabs"), duration_ms=int((time.perf_counter() - t0) * 1000))
+    if tool_name == "switch_tab":
+        return _wrap_result(tool_name, _browser_job("switch_tab", str(args.get("target", "next"))), duration_ms=int((time.perf_counter() - t0) * 1000))
+    if tool_name == "new_tab":
+        browser = str(args.get("browser", "")).lower() or None
+        return _wrap_result(tool_name, _browser_job("tab", browser=browser), duration_ms=int((time.perf_counter() - t0) * 1000))
+    if tool_name == "list_results":
+        return _wrap_result(tool_name, _browser_job("list_results"), duration_ms=int((time.perf_counter() - t0) * 1000))
+    if tool_name == "first_result":
+        return _wrap_result(tool_name, _browser_job("first_result", str(args.get("target", "first"))), duration_ms=int((time.perf_counter() - t0) * 1000))
+
+    if tool_name == "youtube_play":
+        target = str(args.get("target", "")).strip().lower()
+        if target in {"that", "it", "this one", "that one"}:
+            resolved = echo_context.get_context_store().resolve_reference(conv, target)
+            if not resolved:
+                return _wrap_result(tool_name, "Which video do you mean? Search YouTube or list results first.", ok=False, verified=True, detail="ambiguous_reference")
+            target = str(resolved.get("title") or target)
+        has_worker = browser_control._worker is not None and browser_control._worker._ctx is not None
+        explicit_yt = bool(re.search(r"\bon youtube\b", said, re.I)) or target in {"first video", "second video", "first youtube video", "second youtube video", "first", "second", "1st", "2nd", "first result", "second result"}
+        if not has_worker and not explicit_yt:
+            return _wrap_result(tool_name, "Search YouTube first, then select a visible result.", ok=False, verified=True, detail="no_active_browser")
+        return _wrap_result(tool_name, _browser_job("play", target), duration_ms=int((time.perf_counter() - t0) * 1000))
+
+    if tool_name in {"youtube_pause", "youtube_resume"}:
+        op = "pause" if tool_name == "youtube_pause" else "resume"
+        has_worker = browser_control._worker is not None and browser_control._worker._ctx is not None
+        if has_worker:
+            return _wrap_result(tool_name, _browser_job(op), duration_ms=int((time.perf_counter() - t0) * 1000))
+        if "youtube" in said.lower() or "the video" in said.lower() or "playback" in said.lower():
+            return _wrap_result(tool_name, "I don't have an active selected YouTube video.", ok=False, verified=True, detail="no_active_video")
+        return _wrap_result(tool_name, "", ok=False, verified=False, detail="unhandled")
+
+    if tool_name == "get_time":
+        return _wrap_result(tool_name, f"It's {datetime.now().strftime('%I:%M %p').lstrip('0')}.", detail="local_clock")
+    if tool_name == "get_date":
+        return _wrap_result(tool_name, f"Today is {datetime.now().strftime('%A, %d %B %Y')}.", detail="local_clock")
+    if tool_name == "capabilities":
+        return _wrap_result(
+            tool_name,
+            "I'm ECHO. I can answer questions locally, open applications, create approved text documents, "
+            "browse and control YouTube in Hybrid mode, read visible controls in the active window, set reminders and remember preferences.",
+            detail="static_capabilities",
+        )
+    if tool_name == "model_info":
         config = echo_settings.status()
         answer = f"I'm using {config['local_model']} through Ollama. {config['mode'].title()} mode is active."
-        if config['mode'] == 'hybrid':
-            answer += f" Gemini is available for explicit public requests using {config.get('gemini_model', 'the model selected from the API')}." if config['gemini_configured'] else " Gemini is not configured."
-        return answer
-    if m := re.fullmatch(r"(?:what is |calculate )?(-?\d{1,10}) (plus|minus|times|multiplied by|divided by) (-?\d{1,10})", low):
-        left, right = int(m[1]), int(m[3])
-        op = m[2]
-        if op == "divided by" and right == 0:
-            return "Division by zero is undefined."
-        result = {"plus": lambda: left + right, "minus": lambda: left - right,
-                  "times": lambda: left * right, "multiplied by": lambda: left * right,
-                  "divided by": lambda: left / right}[op]()
-        answer = str(result) if isinstance(result, int) else f"{result:.12g}"
-        return f"{left} {op} {right} is {answer}."
-    if m := re.fullmatch(r"remember (?:that )?(.+)", text, re.I):
-        return run_tool(conv, "remember", {"fact": m[1]}, said)
-    if m := re.fullmatch(r"remind me (?:about |to )?(.+?) in (\d+|one|two|three|four|five|ten|fifteen|thirty) (minute|minutes|hour|hours)", text, re.I):
-        numbers = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "ten": 10, "fifteen": 15, "thirty": 30}
-        count = int(m[2]) if m[2].isdigit() else numbers[m[2].lower()]
-        return run_tool(conv, "set_reminder", {"text": m[1], "in_minutes": count * (60 if m[3].lower().startswith("hour") else 1)}, said)
-    if m := re.fullmatch(r"(?:open|launch|start|switch to|focus) (?:the )?(chrome|edge|notepad|calculator|explorer|file explorer|vs code|visual studio code|vscode)(?: browser| app)?", low):
-        if m[1] in {"chrome", "edge"}:
-            echo_settings.update(browser=m[1])
-        return run_tool(conv, "open_app", {"name": _APPS[m[1]]}, said)
-    if m := re.fullmatch(r"open (chrome|edge) and search (google|youtube)(?: for)? (.+)", text, re.I):
-        return _browser_job(m[2].lower(), m[3], m[1].lower())
-    if m := re.fullmatch(r"(?:open|visit) (youtube|google|github|wikipedia|stackoverflow|https?://[^ ]+|[\w.-]+\.[a-z]{2,}(?:/[^ ]*)?)(?: (?:in|using|with) (chrome|edge))?", text, re.I):
-        address = _SITE.get(m[1].lower(), m[1])
-        if not address.startswith(("http://", "https://")):
-            address = "https://" + address
-        if not urlparse(address).hostname or urlparse(address).username or urlparse(address).password:
-            return "Please provide a public web address."
-        return _browser_job("open", address, m[2].lower() if m[2] else None)
-    if m := re.fullmatch(r"(?:open |create )?(?:a )?new (?:browser )?tab(?: in (chrome|edge))?", low):
-        return _browser_job("tab", browser=m[1])
-    if m := re.fullmatch(r"(?:search (google|youtube)(?: for)?|search for|search) (.+?)(?: in (chrome|edge))?", text, re.I):
-        return _browser_job(m[1].lower() if m[1] else "search", m[2], m[3].lower() if m[3] else None)
-    if m := re.fullmatch(r"play (?:the )?(.+?)( on youtube)?", text, re.I):
-        from ultron.server import browser_control
-        if m[2] or (browser_control._worker is not None and browser_control._worker._ctx is not None):
-            target = re.sub(r"\s+youtube\s+(video|result)$", r" \1", m[1].strip(), flags=re.I).lower()
-            return _browser_job("play", target)
-    if low in {
-        "pause", "pause it", "pause playback", "pause video", "pause the video",
-        "pause youtube", "pause youtube video", "pause the youtube video",
-        "resume", "resume it", "resume playback", "resume video", "resume the video",
-        "resume youtube", "resume youtube video", "resume the youtube video",
-    }:
-        from ultron.server import browser_control
-        if browser_control._worker is not None and browser_control._worker._ctx is not None:
-            return _browser_job("pause" if low.startswith("pause") else "resume")
-        if "youtube" in low or "the video" in low:
-            return "I don't have an active selected YouTube video."
-    if re.fullmatch(r"(?:describe|observe|look at) (?:my |the )?(?:active window|screen) visually", low):
-        return visual_window()
-    if re.fullmatch(r"(?:what(?: is|'s) on my screen|what can you see on my screen|which application is open|what buttons are visible|describe my screen|read the text in this window|read this window|what is on the screen)", low):
+        if config["mode"] == "hybrid":
+            answer += (
+                f" Gemini is available for explicit public requests using {config.get('gemini_model', 'the model selected from the API')}."
+                if config["gemini_configured"]
+                else " Gemini is not configured."
+            )
+        return _wrap_result(tool_name, answer, detail="settings_status")
+    if tool_name == "ask_gemini":
+        return _wrap_result(tool_name, echo_settings.public_reason(str(args.get("prompt", ""))), detail="public_gemini", duration_ms=int((time.perf_counter() - t0) * 1000))
+    if tool_name in {"open_app", "focus_window"}:
+        name = str(args.get("name", ""))
+        if name.lower() in {"chrome", "edge"}:
+            echo_settings.update(browser=name.lower())
+        out = run_tool(conv, "open_app", {"name": name}, said)
+        return _wrap_result(tool_name, str(out), detail="delegated_run_tool", duration_ms=int((time.perf_counter() - t0) * 1000))
+    if tool_name == "remember":
+        out = run_tool(conv, "remember", {"fact": str(args.get("fact", ""))}, said)
+        return _wrap_result(tool_name, str(out), detail="delegated_run_tool", duration_ms=int((time.perf_counter() - t0) * 1000))
+    if tool_name == "set_reminder":
+        out = run_tool(conv, "set_reminder", args, said)
+        return _wrap_result(tool_name, str(out), detail="delegated_run_tool", duration_ms=int((time.perf_counter() - t0) * 1000))
+    if tool_name == "list_reminders":
+        out = run_tool(conv, "list_reminders", {}, said)
+        return _wrap_result(tool_name, str(out), detail="delegated_run_tool")
+    if tool_name == "recall":
+        out = run_tool(conv, "recall", {}, said)
+        return _wrap_result(tool_name, str(out), detail="delegated_run_tool")
+    if tool_name == "recent_tasks":
+        from ultron.server import echo_memory
+        tasks = echo_memory.get_live_memory().recent_tasks(5)
+        if not tasks:
+            return _wrap_result(tool_name, "No recent ECHO tasks recorded yet.", detail="empty_history")
+        return _wrap_result(tool_name, "Recent tasks: " + " | ".join(f"{t['command']} ({'ok' if t['ok'] else 'blocked/failed'})" for t in tasks), detail=f"count={len(tasks)}")
+    if tool_name == "visual_window":
+        return _wrap_result(tool_name, visual_window(), detail="opt_in_vision", duration_ms=int((time.perf_counter() - t0) * 1000))
+    if tool_name == "observe_window":
         try:
-            return observe_window("read" in low)
+            return _wrap_result(tool_name, observe_window(bool(args.get("read_text", False)), conv=conv), detail="uia_observation", duration_ms=int((time.perf_counter() - t0) * 1000))
         except Exception as exc:
-            return f"Active-window observation failed ({type(exc).__name__})."
-    if m := re.fullmatch(r"(?:click|open) (?:the )?(search box|search field|visible control .+|button .+)", text, re.I):
-        target = re.sub(r"^(?:visible control|button)\s+", "", m[1], flags=re.I)
+            return _wrap_result(tool_name, f"Active-window observation failed ({type(exc).__name__}).", ok=False, verified=False, detail=type(exc).__name__)
+    if tool_name == "click_control":
+        target = re.sub(r"^(?:visible control|button)\s+", "", str(args.get("target", "")), flags=re.I)
         if target.lower() in {"search box", "search field"}:
-            return run_tool(conv, "desktop_keys", {"keys": "ctrl+f", "app": ""}, said)
+            out = run_tool(conv, "desktop_keys", {"keys": "ctrl+f", "app": ""}, said)
+            return _wrap_result(tool_name, str(out), detail="desktop_keys")
         from ultron.server import desktop_control as desktop
         import uiautomation as auto
         with auto.UIAutomationInitializerInThread():
             window = desktop._window("")
             if window is None:
-                return "No active window was found."
+                return _wrap_result(tool_name, "No active window was found.", ok=False, verified=True, detail="no_window")
             elements = desktop._elements(window)
             matches = [idx for idx, item in enumerate(elements, 1) if not item.password and item.name.casefold() == target.casefold()]
             if len(matches) != 1:
-                return f"I found {len(matches)} exact matches for {target}. Name one visible control explicitly."
+                return _wrap_result(tool_name, f"I found {len(matches)} exact matches for {target}. Name one visible control explicitly.", ok=False, verified=True, detail="ambiguous_control")
             desktop._SHOWN[window.NativeWindowHandle] = elements
-            return run_tool(conv, "desktop_click", {"id": matches[0], "app": ""}, said)
-    if re.fullmatch(r"write (?:a )?(?:short )?introduction (?:about|to|on) (?:artificial intelligence|ai)(?: in notepad)?", low):
-        return _write(conv, "Artificial intelligence (AI) is a branch of computer science that enables machines to perform tasks normally associated with human intelligence. AI systems learn from data, recognize patterns, and make decisions to solve problems. Applications range from healthcare and education to automation and personal assistants.")
-    if m := re.fullmatch(r"(?:write|type) (?:the text )?[\"'](.+)[\"'](?: in notepad)?", text, re.I | re.S):
-        return _write(conv, m[1])
-    if m := re.fullmatch(r"save (?:it|the document|the file)(?: as (.+))?", text, re.I):
-        return _save(conv, m[1] or "")
-    return None
+            out = run_tool(conv, "desktop_click", {"id": matches[0], "app": ""}, said)
+            return _wrap_result(tool_name, str(out), detail="desktop_click")
+    if tool_name == "write_ai_intro":
+        out = _write(
+            conv,
+            "Artificial intelligence (AI) is a branch of computer science that enables machines to perform tasks normally associated with human intelligence. "
+            "AI systems learn from data, recognize patterns, and make decisions to solve problems. Applications range from healthcare and education to automation and personal assistants.",
+        )
+        return _wrap_result(tool_name, out, detail="notepad_draft")
+    if tool_name == "write_draft":
+        return _wrap_result(tool_name, _write(conv, str(args.get("content", ""))), detail="notepad_draft")
+    if tool_name == "save_draft":
+        return _wrap_result(tool_name, _save(conv, str(args.get("filename", ""))), detail="notepad_save")
+    return _wrap_result(tool_name, "", ok=False, verified=False, detail="unhandled")
+
+
+def _handle_single_step(conv: str, step: str, said: str, run_tool) -> echo_tools.ToolResult | None:
+    cleaned = step.strip().rstrip(".?!")
+    if not cleaned:
+        return None
+    intent = echo_planner.classify_intent(cleaned)
+    decision = _ROUTER.route(cleaned)
+    _record_route(decision, intent)
+
+    # Weak Layer-2 matches must never fire inside echo_actions for arbitrary queries.
+    # Only Layer 1 deterministic rules execute directly in the live action path.
+    if decision.layer != "layer1" or decision.tool_call is None:
+        return None
+
+    # Enforce approval gate even for single-step commands (defense in depth).
+    tc = decision.tool_call
+    if tc.name == "delete_guard":
+        return _execute_tool_call(conv, tc.name, tc.args, said or cleaned, run_tool)
+    if tc.name not in {"browser_search", "open_url", "ask_gemini", "remember", "set_reminder", "cancel_task", "write_draft", "write_ai_intro", "find_file", "read_file"}:
+        if reason := echo_planner.requires_approval(cleaned):
+            return _wrap_result(tc.name, f"{reason} No changes were made.", ok=False, verified=True, detail="approval_required")
+
+    result = _execute_tool_call(conv, tc.name, tc.args, said or cleaned, run_tool)
+    if result.verification_detail == "unhandled":
+        return None
+    return result
+
+
+def execute_routed(conv: str, text: str, said: str, run_tool) -> echo_tools.ToolResult | None:
+    """Route and execute via IntentRouter -> echo_planner -> Guardian -> echo_tools -> ToolResult."""
+    cleaned = text.strip().rstrip(".?!")
+    if not cleaned:
+        return None
+    intent = echo_planner.classify_intent(cleaned)
+    tok = _ACTIVE_CONV.set(conv)
+    try:
+        steps = echo_planner.split_steps(cleaned)
+        if len(steps) > 1:
+            first_dec = _ROUTER.route(steps[0])
+            if first_dec.layer == "layer1" or echo_planner.requires_approval(cleaned):
+                last_res: dict[str, echo_tools.ToolResult] = {}
+
+                def _step_cb(c: str, s: str, orig: str, rt):
+                    res = _handle_single_step(c, s, s, rt)
+                    if res is not None:
+                        last_res[s] = res
+                        if not res.ok:
+                            st = "approval_required" if res.verification_detail == "approval_required" else "failed"
+                            return {"status": st, "detail": res.output}
+                        return res.output
+                    return None
+
+                report = echo_planner.execute_plan(conv, steps, said or cleaned, run_tool, _step_cb, intent=intent)
+                ok = report["status"] == "completed"
+                verified = all(r["status"] == "ok" for r in report["results"]) if report["results"] else False
+                _log_live_task(cleaned, ok, verified, report["summary"])
+                return echo_tools.ToolResult(
+                    tool="planner",
+                    ok=ok,
+                    output=report["summary"],
+                    verified=verified,
+                    verification_detail=f"status={report['status']},steps={report['completed_steps']}/{report['total_steps']}",
+                    llm_calls=0,
+                    duration_ms=int(report["duration_ms"]),
+                    data=report,
+                )
+
+        single_decision = _ROUTER.route(cleaned)
+        _record_route(single_decision, intent)
+        if single_decision.layer != "layer1" or single_decision.tool_call is None:
+            if intent == "EXECUTE" and (reason := echo_planner.requires_approval(cleaned)):
+                res = _wrap_result("guardian_gate", f"{reason} No changes were made.", ok=False, verified=True, detail="approval_required")
+                _log_live_task(cleaned, False, True, res.output)
+                return res
+            return None
+
+        # Cancel and destructive delete_guard invoke their typed tools directly so their
+        # exact structured messages / cancel signals are never masked.
+        if single_decision.tool_call.name in {"cancel_task", "delete_guard"}:
+            res = _execute_tool_call(conv, single_decision.tool_call.name, single_decision.tool_call.args, said or cleaned, run_tool)
+            _log_live_task(cleaned, res.ok, res.verified, res.output)
+            return res
+
+        holder: dict[str, echo_tools.ToolResult] = {}
+
+        def _single_cb(c: str, s: str, orig: str, rt):
+            res = _handle_single_step(c, s, orig, rt)
+            if res is not None:
+                holder["result"] = res
+                if not res.ok:
+                    st = "approval_required" if res.verification_detail == "approval_required" else "failed"
+                    return {"status": st, "detail": res.output}
+                return res.output
+            return None
+
+        report = echo_planner.execute_plan(conv, [cleaned], said or cleaned, run_tool, _single_cb, intent=intent)
+        if report["status"] == "approval_required":
+            detail = report["results"][0]["detail"] if report["results"] else "Approval required."
+            res = _wrap_result("guardian_gate", f"{detail} No changes were made.", ok=False, verified=True, detail="approval_required")
+            _log_live_task(cleaned, False, True, res.output)
+            return res
+        if "result" in holder:
+            res = holder["result"]
+            _log_live_task(cleaned, res.ok, res.verified, res.output)
+            return res
+        if report["status"] == "failed":
+            detail = report["results"][0]["detail"] if report["results"] else "Step failed."
+            res = _wrap_result(single_decision.tool_call.name, detail, ok=False, verified=False, detail="step_exception")
+            _log_live_task(cleaned, False, False, res.output)
+            return res
+        return None
+    finally:
+        _ACTIVE_CONV.reset(tok)
+
+
+def _log_live_task(command: str, ok: bool, verified: bool, summary: str) -> None:
+    if os.environ.get("ECHO_LITE") != "1":
+        return
+    try:
+        from ultron.server import echo_memory
+        echo_memory.get_live_memory().log_task(command, ok, verified, summary)
+    except Exception:
+        pass
+
+
+def handle(conv: str, text: str, said: str, run_tool) -> str | None:
+    """Handle explicit, bounded commands before asking the local model to plan."""
+    result = execute_routed(conv, text, said, run_tool)
+    return result.output if result is not None else None

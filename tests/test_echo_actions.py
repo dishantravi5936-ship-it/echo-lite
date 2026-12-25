@@ -63,8 +63,9 @@ def test_deterministic_arithmetic_and_open_app(monkeypatch):
 
 
 def test_mode_switch_uses_echo_settings(monkeypatch):
-    saved = {}
-    monkeypatch.setattr(echo_settings, "update", lambda **kw: saved.update(kw) or saved)
+    saved = {"mode": "offline"}
+    monkeypatch.setattr(echo_settings, "update", lambda **kw: saved.update(kw) or dict(saved))
+    monkeypatch.setattr(echo_settings, "get", lambda: dict(saved))
     assert echo_actions.handle("c1", "Switch to offline mode", "", lambda *a: "") == "Offline mode enabled."
     assert saved["mode"] == "offline"
     assert echo_actions.handle("c1", "Enable hybrid mode", "", lambda *a: "") == "Hybrid mode enabled."
@@ -72,8 +73,9 @@ def test_mode_switch_uses_echo_settings(monkeypatch):
 
 
 def test_mic_dnd_and_speech_controls(monkeypatch):
-    saved = {}
-    monkeypatch.setattr(echo_settings, "update", lambda **kw: saved.update(kw) or saved)
+    saved = {"mic_enabled": True, "dnd": False, "speaking_enabled": True}
+    monkeypatch.setattr(echo_settings, "update", lambda **kw: saved.update(kw) or dict(saved))
+    monkeypatch.setattr(echo_settings, "get", lambda: dict(saved))
 
     assert "off" in echo_actions.handle("c1", "Stop listening", "", lambda *a: "").lower()
     assert saved["mic_enabled"] is False

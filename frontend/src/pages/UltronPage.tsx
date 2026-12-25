@@ -238,14 +238,87 @@ export function UltronPage() {
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const [showSettings, setShowSettings] = useState(false);
-  type EchoConfig = { mode: 'offline' | 'hybrid'; browser: 'chrome' | 'edge'; voice_id: string; online_voice: boolean; local_model: string; gemini_configured?: boolean; elevenlabs_configured?: boolean };
-  const [echoConfig, setEchoConfig] = useState<EchoConfig>({ mode: 'offline', browser: 'chrome', voice_id: 'JBFqnCBsd6RMkjVDRZzb', online_voice: true, local_model: CONFIGURED_LOCAL_MODEL });
+  type EchoConfig = {
+    mode: 'offline' | 'hybrid';
+    browser: 'chrome' | 'edge';
+    voice_id: string;
+    online_voice: boolean;
+    local_model: string;
+    mic_enabled?: boolean;
+    wake_word_enabled?: boolean;
+    dnd?: boolean;
+    speaking_enabled?: boolean;
+    active_provider?: string;
+    active_model?: string;
+    gemini_model?: string;
+    gemini_configured?: boolean;
+    elevenlabs_configured?: boolean;
+  };
+  type EchoResources = {
+    ram_total_mb: number;
+    ram_available_mb: number;
+    ram_used_percent: number;
+    gpu_name?: string;
+    vram_used_mb?: number;
+    vram_total_mb?: number;
+    pressure_level: string;
+    active_model?: string;
+    vram_owner?: string;
+    recommended_backend: string;
+    active_task?: { status: string; total_steps: number; completed: number; current_step: string } | null;
+    last_task?: { status: string; total_steps: number; completed: number; duration_ms?: number } | null;
+  };
+  type GeminiHealth = { status: string; model?: string; latency_ms?: number; detail?: string };
+  type EchoVoice = { voice_id: string; name: string; gender?: string; accent?: string };
+  const [echoConfig, setEchoConfig] = useState<EchoConfig>({
+    mode: 'offline',
+    browser: 'chrome',
+    voice_id: 'XrExE9yKIg1WjnnlVkGX',
+    online_voice: true,
+    mic_enabled: true,
+    wake_word_enabled: true,
+    dnd: false,
+    speaking_enabled: true,
+    local_model: CONFIGURED_LOCAL_MODEL,
+  });
+  const [echoResources, setEchoResources] = useState<EchoResources | null>(null);
+  const [geminiHealth, setGeminiHealth] = useState<GeminiHealth | null>(null);
+  const [echoVoices, setEchoVoices] = useState<EchoVoice[]>([]);
   const [echoNotice, setEchoNotice] = useState('');
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
   const refreshEcho = useCallback(() => {
     fetch('/v1/echo/settings', { headers: authHeaders() }).then(r => r.ok ? r.json() : null).then(value => { if (value) setEchoConfig(value); }).catch(() => undefined);
+    fetch('/v1/echo/resources', { headers: authHeaders() }).then(r => r.ok ? r.json() : null).then(value => { if (value) setEchoResources(value); }).catch(() => undefined);
   }, []);
-  useEffect(() => { refreshEcho(); }, [showSettings, refreshEcho]);
+  const checkGeminiHealth = useCallback(() => {
+    fetch('/v1/echo/gemini-health', { headers: authHeaders() })
+      .then(r => r.ok ? r.json() : null)
+      .then(value => { if (value) setGeminiHealth(value); })
+      .catch(() => setGeminiHealth({ status: 'unavailable', detail: 'Health check failed.' }));
+  }, []);
+  const loadEchoVoices = useCallback(() => {
+    fetch('/v1/echo/voices?gender=female', { headers: authHeaders() })
+      .then(r => r.ok ? r.json() : null)
+      .then(value => { if (value?.voices) setEchoVoices(value.voices); })
+      .catch(() => undefined);
+  }, []);
+  const cancelEchoTask = useCallback(() => {
+    fetch('/v1/echo/cancel', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }), body: '{}' })
+      .then(() => refreshEcho())
+      .catch(() => undefined);
+  }, [refreshEcho]);
+  useEffect(() => {
+    refreshEcho();
+    if (showSettings) {
+      checkGeminiHealth();
+      loadEchoVoices();
+    }
+  }, [showSettings, refreshEcho, checkGeminiHealth, loadEchoVoices]);
+  useEffect(() => {
+    if (!DIRECT_LOCAL) return;
+    const id = window.setInterval(refreshEcho, 5000);
+    return () => window.clearInterval(id);
+  }, [refreshEcho]);
   const saveEcho = async (patch: Partial<EchoConfig>) => {
     const next = { ...echoConfig, ...patch };
     try {
@@ -795,7 +868,10 @@ export function UltronPage() {
       URL.revokeObjectURL(previewAudioRef.current.src);
       previewAudioRef.current = null;
     }
-    if (DIRECT_LOCAL) void fetch('/v1/echo/stop', {method: 'POST', headers: authHeaders({'Content-Type': 'application/json'}), body: '{}'}).catch(() => undefined);
+    if (DIRECT_LOCAL) {
+      void fetch('/v1/echo/stop', {method: 'POST', headers: authHeaders({'Content-Type': 'application/json'}), body: '{}'}).catch(() => undefined);
+      void fetch('/v1/echo/cancel', {method: 'POST', headers: authHeaders({'Content-Type': 'application/json'}), body: '{}'}).catch(() => undefined);
+    }
     orbRef.current.tools = 0;
     orbRef.current.effort = 'easy';
     markSpoke(); // keep filtering echo of the cut-off reply
@@ -1659,15 +1735,19 @@ export function UltronPage() {
             </div>
           )}
           <dl>
+            <dt>Provider</dt>
+            <dd>{echoConfig.active_provider ? `${echoConfig.active_provider} · ${echoConfig.active_model || echoConfig.local_model}` : `${echoConfig.mode} · ${echoConfig.local_model}`}</dd>
             <dt>Model</dt>
             <dd title={stats?.model}>{stats?.model ? stats.model.split('/').pop() : DIRECT_LOCAL ? echoConfig.local_model : settings.model === 'ultron-free' ? 'Cloud · auto-fallback' : 'Local only'}</dd>
-            {stats?.gpu && <><dt>Graphics</dt><dd>{stats.gpu.name}</dd></>}
+            {(echoResources?.gpu_name || stats?.gpu) && <><dt>Graphics</dt><dd>{echoResources?.gpu_name || stats?.gpu?.name}</dd></>}
+            {echoResources && <><dt>Memory</dt><dd>{echoResources.ram_available_mb} / {echoResources.ram_total_mb} MiB free ({echoResources.pressure_level})</dd></>}
+            {echoResources?.vram_total_mb ? <><dt>VRAM</dt><dd>{echoResources.vram_used_mb ?? 0} / {echoResources.vram_total_mb} MiB{echoResources.vram_owner ? ` · ${echoResources.vram_owner}` : ''}</dd></> : null}
             <dt>Speed</dt>
             <dd>{!stats ? 'connecting…' : stats.reply_ms ? `${(stats.reply_ms / 1000).toFixed(1)} s to first word` : 'no reply yet'}</dd>
             <dt>Ears</dt>
-            <dd>{settings.ears === 'browser' ? `Browser · ${settings.lang}` : 'Whisper · local'}</dd>
+            <dd>{echoConfig.mic_enabled === false ? 'Mic off' : echoConfig.dnd ? 'Do Not Disturb' : settings.ears === 'browser' ? `Browser · ${settings.lang}` : 'Whisper · local'}</dd>
             <dt>Voice</dt>
-            <dd>{settings.engine === 'ultron' ? (echoConfig.mode === 'hybrid' && echoConfig.elevenlabs_configured ? 'ECHO / ElevenLabs' : 'Windows SAPI') : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser' : `Kokoro · ${settings.kokoroVoice}`}</dd>
+            <dd>{echoConfig.speaking_enabled === false || echoConfig.dnd ? 'Muted' : settings.engine === 'ultron' ? (echoConfig.mode === 'hybrid' && echoConfig.elevenlabs_configured ? 'ECHO / ElevenLabs' : 'Windows SAPI') : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser' : `Kokoro · ${settings.kokoroVoice}`}</dd>
             <dt>Uptime</dt>
             <dd>{stats ? uptime(stats.uptime_s) : 'connecting…'}</dd>
           </dl>
@@ -1683,6 +1763,17 @@ export function UltronPage() {
           </button>
           <div className="jv-body" inert={folded.now}>
           <div>
+            {echoResources?.active_task && (
+              <p className="jv-activity">
+                Task {echoResources.active_task.completed}/{echoResources.active_task.total_steps}: {echoResources.active_task.current_step}{' '}
+                <button className="jv-reset" onClick={cancelEchoTask}>Cancel task</button>
+              </p>
+            )}
+            {!echoResources?.active_task && echoResources?.last_task && (
+              <p className="jv-hint">
+                Last task: {echoResources.last_task.status} ({echoResources.last_task.completed}/{echoResources.last_task.total_steps} steps{typeof echoResources.last_task.duration_ms === 'number' ? `, ${Math.round(echoResources.last_task.duration_ms)} ms` : ''})
+              </p>
+            )}
             {stats?.activity && <p className="jv-activity">{stats.activity}</p>}
             <ol className="jv-feed">
               {(stats?.actions ?? []).map((a) => (
@@ -1837,7 +1928,18 @@ export function UltronPage() {
 
             <label>Intelligence mode<select value={echoConfig.mode} onChange={e => void saveEcho({mode: e.target.value as EchoConfig['mode']})}><option value="offline">Offline - Ollama {echoConfig.local_model}</option><option value="hybrid">Hybrid - local tools, private-by-default AI</option></select></label>
             <label>Browser<select value={echoConfig.browser} onChange={e => void saveEcho({browser: e.target.value as EchoConfig['browser']})}><option value="chrome">Google Chrome</option><option value="edge">Microsoft Edge</option></select></label>
-            <fieldset><legend>Online voice and reasoning</legend><p className="jv-hint">Gemini {echoConfig.gemini_configured ? 'configured' : 'key missing'} / ElevenLabs {echoConfig.elevenlabs_configured ? 'configured' : 'key missing'}. Use configure-cloud.cmd locally. Say "Ask Gemini: ..." for a public question.</p>
+            <fieldset><legend>ECHO controls &amp; privacy</legend>
+              <label><input type="checkbox" checked={echoConfig.mic_enabled !== false} onChange={e => void saveEcho({mic_enabled: e.target.checked})} /> Microphone enabled (releases OS handle when off)</label>
+              <label><input type="checkbox" checked={Boolean(echoConfig.dnd)} onChange={e => void saveEcho({dnd: e.target.checked})} /> Do Not Disturb (mutes speech &amp; wake)</label>
+              <label><input type="checkbox" checked={echoConfig.speaking_enabled !== false} onChange={e => void saveEcho({speaking_enabled: e.target.checked})} /> Speaking enabled</label>
+              {echoResources && <p className="jv-hint">RAM {echoResources.ram_available_mb}/{echoResources.ram_total_mb} MiB free ({echoResources.pressure_level}) · Backend: {echoResources.recommended_backend}{echoResources.active_model ? ` · Active: ${echoResources.active_model}` : ''}</p>}
+            </fieldset>
+            <fieldset><legend>Online voice and reasoning</legend>
+              <p className="jv-hint">Gemini {echoConfig.gemini_configured ? 'configured' : 'key missing'}{geminiHealth ? ` (${geminiHealth.status}${geminiHealth.model ? `, ${geminiHealth.model}` : ''}${geminiHealth.latency_ms ? `, ${geminiHealth.latency_ms} ms` : ''})` : ''} / ElevenLabs {echoConfig.elevenlabs_configured ? 'configured' : 'key missing'}. Use configure-cloud.cmd locally. Say "Ask Gemini: ..." for a public question.</p>
+              <button className="jv-reset" onClick={checkGeminiHealth}>Check Gemini health</button>
+              {echoVoices.length > 0 && (
+                <label>Female ElevenLabs voice<select value={echoConfig.voice_id} onChange={e => void saveEcho({voice_id: e.target.value})}>{echoVoices.map(v => <option key={v.voice_id} value={v.voice_id}>{v.name}{v.accent ? ` (${v.accent})` : ''}</option>)}</select></label>
+              )}
               <label>Authorized ElevenLabs voice ID<input defaultValue={echoConfig.voice_id} key={echoConfig.voice_id} onBlur={e => void saveEcho({voice_id: e.target.value.trim()})} /></label>
               <label><input type="checkbox" checked={echoConfig.online_voice} onChange={e => void saveEcho({online_voice: e.target.checked})} /> Natural voice for approved public answers</label>
               <button className="jv-reset" onClick={() => void previewVoice()}>Preview voice</button>{echoNotice && <p className="jv-hint" role="status">{echoNotice}</p>}

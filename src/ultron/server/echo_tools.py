@@ -1,10 +1,13 @@
-"""Pydantic-validated typed tool registry with post-condition verification for ECHO."""
+"""Pydantic-validated typed tool registry with Guardian gates and post-condition verification for ECHO."""
 from __future__ import annotations
 
 import hashlib
 import time
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterator, Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -12,6 +15,21 @@ from ultron.core.paths import get_config_dir
 from ultron.server import echo_settings
 
 _WORKSPACE = get_config_dir() / "demo-workspace"
+_WORKSPACE_OVERRIDE: ContextVar[Path | None] = ContextVar("echo_ws_override", default=None)
+
+
+def active_workspace() -> Path:
+    return _WORKSPACE_OVERRIDE.get() or _WORKSPACE
+
+
+@contextmanager
+def workspace_scope(path: Path) -> Iterator[None]:
+    """Thread-safe workspace override used by echo_actions and tests."""
+    tok = _WORKSPACE_OVERRIDE.set(path)
+    try:
+        yield
+    finally:
+        _WORKSPACE_OVERRIDE.reset(tok)
 
 
 class ToolResult(BaseModel):
@@ -60,6 +78,17 @@ class RenameFileArgs(BaseModel):
     dst: str = Field(min_length=1, max_length=100, pattern=r"^[\w .-]+$")
 
 
+class MoveFileArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    src: str = Field(min_length=1, max_length=100, pattern=r"^[\w .-]+$")
+    folder: str = Field(min_length=1, max_length=80, pattern=r"^[\w .-]+$")
+
+
+class FindFileArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str = Field(min_length=1, max_length=120)
+
+
 class ArithmeticArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     left: int
@@ -73,9 +102,33 @@ class EmptyArgs(BaseModel):
 
 class BrowserSearchArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    browser: Literal["chrome", "edge"]
-    site: Literal["google", "youtube"]
+    browser: Literal["chrome", "edge", ""] = ""
+    site: Literal["google", "youtube", "search"] = "search"
     query: str = Field(min_length=1, max_length=200)
+
+
+class BrowserOpenUrlArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    url: str = Field(min_length=4, max_length=500)
+    browser: Literal["chrome", "edge", ""] = ""
+
+
+class BrowserTabsArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["list", "new", "switch"]
+    target: str = Field(default="", max_length=20)
+    browser: Literal["chrome", "edge", ""] = ""
+
+
+class BrowserYoutubeArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["play", "pause", "resume", "list_results", "first_result"]
+    target: str = Field(default="", max_length=160)
+
+
+class DeleteGuardArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    target: str = Field(min_length=1, max_length=200)
 
 
 class _RegisteredTool:
@@ -84,7 +137,7 @@ class _RegisteredTool:
         name: str,
         description: str,
         schema: type[BaseModel],
-        handler: Callable[[BaseModel], tuple[bool, str, bool, str, dict[str, Any]]],
+        handler: Callable[..., tuple[bool, str, bool, str, dict[str, Any]]],
         risk: Literal["read_only", "reversible", "sensitive", "destructive"] = "reversible",
     ) -> None:
         self.name = name
@@ -110,14 +163,25 @@ def _register(
 
 
 def _safe_ws_path(name: str) -> Path | None:
-    candidate = (_WORKSPACE / name.strip()).resolve()
-    if candidate.parent != _WORKSPACE.resolve() or name.strip() in {".", ".."}:
+    ws = active_workspace().resolve()
+    raw = name.strip().strip(".")
+    if not raw or name.strip() in {".", ".."} or "/" in name or "\\" in name:
+        return None
+    candidate = (ws / name.strip()).resolve()
+    if candidate.parent != ws:
         return None
     return candidate
 
 
+def _validate_public_url(raw: str) -> str | None:
+    parsed = urlparse(raw.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        return None
+    return raw.strip()
+
+
 @_register("set_mode", "Switch ECHO between offline and hybrid mode with persisted verification.", SetModeArgs)
-def _tool_set_mode(args: SetModeArgs):
+def _tool_set_mode(args: SetModeArgs, **_kw):
     echo_settings.update(mode=args.mode)
     actual = echo_settings.get().get("mode")
     ok = actual == args.mode
@@ -125,34 +189,38 @@ def _tool_set_mode(args: SetModeArgs):
 
 
 @_register("set_mic", "Enable or disable the global microphone switch with persisted verification.", SetBoolSettingArgs)
-def _tool_set_mic(args: SetBoolSettingArgs):
+def _tool_set_mic(args: SetBoolSettingArgs, **_kw):
     echo_settings.update(mic_enabled=args.enabled)
     actual = bool(echo_settings.get().get("mic_enabled"))
     ok = actual is args.enabled
-    label = "on" if args.enabled else "off"
-    return ok, f"Microphone is now {label}." if ok else "Failed to update microphone state.", ok, f"persisted mic_enabled={actual}", {"mic_enabled": actual}
+    msg = (
+        "Microphone is now on."
+        if args.enabled
+        else "Microphone is now off. Re-enable it in settings or HUD when you want voice input."
+    )
+    return ok, msg if ok else "Failed to update microphone state.", ok, f"persisted mic_enabled={actual}", {"mic_enabled": actual}
 
 
 @_register("set_dnd", "Enable or disable Do Not Disturb with persisted verification.", SetBoolSettingArgs)
-def _tool_set_dnd(args: SetBoolSettingArgs):
+def _tool_set_dnd(args: SetBoolSettingArgs, **_kw):
     echo_settings.update(dnd=args.enabled)
     actual = bool(echo_settings.get().get("dnd"))
     ok = actual is args.enabled
-    label = "enabled" if args.enabled else "disabled"
-    return ok, f"Do Not Disturb {label}." if ok else "Failed to update DND state.", ok, f"persisted dnd={actual}", {"dnd": actual}
+    msg = "Do Not Disturb enabled. Text chat remains available." if args.enabled else "Do Not Disturb disabled."
+    return ok, msg if ok else "Failed to update DND state.", ok, f"persisted dnd={actual}", {"dnd": actual}
 
 
 @_register("set_speaking", "Enable or disable spoken responses with persisted verification.", SetBoolSettingArgs)
-def _tool_set_speaking(args: SetBoolSettingArgs):
+def _tool_set_speaking(args: SetBoolSettingArgs, **_kw):
     echo_settings.update(speaking_enabled=args.enabled)
     actual = bool(echo_settings.get().get("speaking_enabled"))
     ok = actual is args.enabled
-    label = "enabled" if args.enabled else "muted"
-    return ok, f"Spoken responses {label}." if ok else "Failed to update speaking state.", ok, f"persisted speaking_enabled={actual}", {"speaking_enabled": actual}
+    msg = "Spoken responses enabled." if args.enabled else "Spoken responses muted."
+    return ok, msg if ok else "Failed to update speaking state.", ok, f"persisted speaking_enabled={actual}", {"speaking_enabled": actual}
 
 
 @_register("create_folder", "Create a folder inside the scoped ECHO demo workspace and verify existence.", CreateFolderArgs)
-def _tool_create_folder(args: CreateFolderArgs):
+def _tool_create_folder(args: CreateFolderArgs, **_kw):
     dest = _safe_ws_path(args.name)
     if dest is None:
         return False, "Choose a simple folder name inside the demo workspace.", False, "path rejected", {}
@@ -161,12 +229,15 @@ def _tool_create_folder(args: CreateFolderArgs):
     return exists, f"Created folder {dest.name} in the demo workspace." if exists else "Folder creation could not be verified.", exists, f"is_dir={exists}", {"path": str(dest)}
 
 
-@_register("write_file", "Write a text file inside the scoped demo workspace and verify content SHA-256.", WriteFileArgs)
-def _tool_write_file(args: WriteFileArgs):
+@_register("write_file", "Write a new text file inside the scoped demo workspace and verify content SHA-256 (refuses overwrite without approval).", WriteFileArgs)
+def _tool_write_file(args: WriteFileArgs, *, approved: bool = False, **_kw):
     dest = _safe_ws_path(args.filename)
     if dest is None:
         return False, "Choose a simple filename inside the demo workspace.", False, "path rejected", {}
-    _WORKSPACE.mkdir(parents=True, exist_ok=True)
+    if dest.exists() and not approved:
+        return False, f"Overwriting {dest.name} requires explicit owner approval. No changes were made.", True, "approval_required", {}
+    ws = active_workspace()
+    ws.mkdir(parents=True, exist_ok=True)
     expected = hashlib.sha256(args.content.encode("utf-8")).hexdigest()
     dest.write_text(args.content, encoding="utf-8")
     actual = hashlib.sha256(dest.read_bytes()).hexdigest() if dest.is_file() else ""
@@ -175,7 +246,7 @@ def _tool_write_file(args: WriteFileArgs):
 
 
 @_register("read_file", "Read a plain-text file inside the scoped demo workspace.", ReadFileArgs, risk="read_only")
-def _tool_read_file(args: ReadFileArgs):
+def _tool_read_file(args: ReadFileArgs, **_kw):
     from ultron.server.ultron_safety import looks_secret, redact
     target = _safe_ws_path(args.filename)
     if target is None or not target.is_file():
@@ -189,7 +260,7 @@ def _tool_read_file(args: ReadFileArgs):
 
 
 @_register("rename_file", "Rename a file inside the scoped demo workspace without overwriting.", RenameFileArgs)
-def _tool_rename_file(args: RenameFileArgs):
+def _tool_rename_file(args: RenameFileArgs, **_kw):
     src = _safe_ws_path(args.src)
     dst = _safe_ws_path(args.dst)
     if src is None or dst is None:
@@ -203,8 +274,48 @@ def _tool_rename_file(args: RenameFileArgs):
     return verified, f"Renamed {src.name} to {dst.name}." if verified else "Rename verification failed.", verified, f"src_gone={not src.exists()},dst_exists={dst.is_file()}", {"src": src.name, "dst": dst.name}
 
 
+@_register("move_file", "Move a file into a subfolder inside the scoped demo workspace without overwriting.", MoveFileArgs)
+def _tool_move_file(args: MoveFileArgs, **_kw):
+    src = _safe_ws_path(args.src)
+    folder = _safe_ws_path(args.folder)
+    if src is None or folder is None:
+        return False, "Move is restricted to the demo workspace.", False, "path rejected", {}
+    if not src.is_file():
+        return False, f"File {args.src} was not found in the demo workspace.", False, "src_missing", {}
+    folder.mkdir(parents=True, exist_ok=True)
+    dst = folder / src.name
+    if dst.exists():
+        return False, f"{dst.name} already exists in {folder.name}.", False, "dst_exists", {}
+    src.rename(dst)
+    verified = (not src.exists()) and dst.is_file()
+    return verified, f"Moved {src.name} to {folder.name}." if verified else "Move verification failed.", verified, f"src_gone={not src.exists()},dst_exists={dst.is_file()}", {"src": src.name, "folder": folder.name}
+
+
+@_register("find_file", "Find files by name inside the scoped demo workspace or Documents (capped at 5 matches).", FindFileArgs, risk="read_only")
+def _tool_find_file(args: FindFileArgs, **_kw):
+    from ultron.server.ultron_safety import looks_secret, redact
+    needle = args.query.strip().strip('"').casefold()
+    if not needle:
+        return False, "Tell me which filename to search for.", True, "empty_query", {}
+    ws = active_workspace()
+    matches: list[str] = []
+    for root in (ws, Path.home() / "Documents"):
+        if not root.exists():
+            continue
+        for item in root.rglob("*"):
+            if item.is_file() and needle in item.name.casefold() and not looks_secret(item.name):
+                matches.append(redact(str(item)))
+                if len(matches) >= 5:
+                    break
+        if len(matches) >= 5:
+            break
+    if not matches:
+        return True, f"No files matching {args.query.strip()} were found in the demo workspace or Documents.", True, "matches=0", {"matches": []}
+    return True, "Found: " + "; ".join(matches), True, f"matches={len(matches)}", {"matches": matches}
+
+
 @_register("arithmetic", "Compute exact integer arithmetic deterministically without calling an LLM.", ArithmeticArgs, risk="read_only")
-def _tool_arithmetic(args: ArithmeticArgs):
+def _tool_arithmetic(args: ArithmeticArgs, **_kw):
     if args.op == "divided by" and args.right == 0:
         return False, "Division by zero is undefined.", True, "division_by_zero", {}
     val = {
@@ -218,7 +329,7 @@ def _tool_arithmetic(args: ArithmeticArgs):
 
 
 @_register("system_status", "Report live system RAM, GPU VRAM, and recommended inference backend.", EmptyArgs, risk="read_only")
-def _tool_system_status(_args: EmptyArgs):
+def _tool_system_status(_args: EmptyArgs, **_kw):
     from ultron.server import echo_resources
     snap = echo_resources.snapshot()
     gpu_part = (
@@ -230,8 +341,62 @@ def _tool_system_status(_args: EmptyArgs):
     return True, msg, True, "live_snapshot", snap
 
 
+@_register("browser_search", "Search Google or YouTube in the configured Playwright browser (Hybrid mode only).", BrowserSearchArgs, risk="read_only")
+def _tool_browser_search(args: BrowserSearchArgs, **_kw):
+    from ultron.server import echo_actions
+    out = echo_actions._browser_job(args.site, args.query, args.browser or None)
+    ok = "requires Hybrid mode" not in out and "is not installed" not in out and "could not be verified" not in out and "too low" not in out
+    return ok, out, ok, f"browser={args.browser or 'default'},site={args.site}", {"browser": args.browser, "site": args.site, "query": args.query}
+
+
+@_register("browser_open_url", "Open a validated public HTTP/HTTPS URL in the configured Playwright browser (Hybrid mode only).", BrowserOpenUrlArgs, risk="read_only")
+def _tool_browser_open_url(args: BrowserOpenUrlArgs, **_kw):
+    safe = _validate_public_url(args.url)
+    if safe is None:
+        return False, "Please provide a public web address.", True, "url_rejected", {}
+    from ultron.server import echo_actions
+    out = echo_actions._browser_job("open", safe, args.browser or None)
+    ok = "requires Hybrid mode" not in out and "could not be verified" not in out and "too low" not in out
+    return ok, out, ok, "public_url_validated", {"url": safe}
+
+
+@_register("browser_tabs", "List, open, or switch tabs in the controlled Playwright browser.", BrowserTabsArgs, risk="reversible")
+def _tool_browser_tabs(args: BrowserTabsArgs, **_kw):
+    from ultron.server import echo_actions
+    action_map = {"list": "list_tabs", "new": "tab", "switch": "switch_tab"}
+    out = echo_actions._browser_job(action_map[args.action], args.target, args.browser or None)
+    ok = "requires Hybrid mode" not in out and "could not be verified" not in out and "between 1 and" not in out
+    return ok, out, ok, f"tab_action={args.action}", {"action": args.action, "target": args.target}
+
+
+@_register("browser_youtube", "Control YouTube playback or inspect visible search results in the controlled Playwright browser.", BrowserYoutubeArgs, risk="reversible")
+def _tool_browser_youtube(args: BrowserYoutubeArgs, **_kw):
+    from ultron.server import echo_actions
+    out = echo_actions._browser_job(args.action, args.target)
+    ok = "could not be verified" not in out and "requires Hybrid mode" not in out and "don't have an active" not in out
+    return ok, out, ok, f"youtube_action={args.action}", {"action": args.action, "target": args.target}
+
+
+@_register("cancel_task", "Cancel the currently running multi-step planner task immediately.", EmptyArgs, risk="reversible")
+def _tool_cancel_task(_args: EmptyArgs, **_kw):
+    from ultron.server import echo_planner
+    had_task = echo_planner.cancel_active()
+    msg = "Stopped the current task." if had_task else "No active task was running; cancel signal set."
+    return True, msg, True, f"had_task={had_task}", {"cancelled_task": had_task}
+
+
+@_register("delete_guard", "Destructive deletion request gate — always requires explicit owner approval.", DeleteGuardArgs, risk="destructive")
+def _tool_delete_guard(args: DeleteGuardArgs, **_kw):
+    return False, f"Deleting '{args.target}' requires explicit owner confirmation. No changes were made.", True, "approval_required", {"target": args.target}
+
+
 def list_tools() -> list[str]:
     return sorted(_REGISTRY)
+
+
+def tool_risk(name: str) -> str | None:
+    tool = _REGISTRY.get(name)
+    return tool.risk if tool else None
 
 
 def json_schemas() -> list[dict[str, Any]]:
@@ -249,8 +414,11 @@ def json_schemas() -> list[dict[str, Any]]:
     ]
 
 
-def execute(name: str, raw_args: dict[str, Any]) -> ToolResult:
-    """Validate arguments strictly with Pydantic, execute, and verify post-conditions."""
+def execute(name: str, raw_args: dict[str, Any], *, approved: bool = False) -> ToolResult:
+    """Validate arguments strictly with Pydantic, enforce Guardian gates, execute, and verify post-conditions."""
+    from ultron import owner_lock
+    from ultron.server.ultron_safety import redact
+
     t0 = time.perf_counter()
     tool = _REGISTRY.get(name)
     if tool is None:
@@ -260,6 +428,24 @@ def execute(name: str, raw_args: dict[str, Any]) -> ToolResult:
             output=f"Unknown typed tool: {name}.",
             verified=False,
             verification_detail="unregistered_tool",
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+        )
+    if not isinstance(raw_args, dict):
+        return ToolResult(
+            tool=name,
+            ok=False,
+            output=f"Invalid arguments for {name}.",
+            verified=False,
+            verification_detail="validation_error:not_dict",
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+        )
+    if not owner_lock.allowed(name):
+        return ToolResult(
+            tool=name,
+            ok=False,
+            output="Owner lock is on: only you can run this action.",
+            verified=True,
+            verification_detail="owner_lock_denied",
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )
     try:
@@ -273,11 +459,20 @@ def execute(name: str, raw_args: dict[str, Any]) -> ToolResult:
             verification_detail=f"validation_error:{exc.error_count()}",
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )
-    ok, output, verified, detail, data = tool.handler(parsed)
+    if tool.risk in {"sensitive", "destructive"} and not approved:
+        return ToolResult(
+            tool=name,
+            ok=False,
+            output=f"Action '{name}' requires explicit owner confirmation. No changes were made.",
+            verified=True,
+            verification_detail="approval_required",
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+        )
+    ok, output, verified, detail, data = tool.handler(parsed, approved=approved)
     return ToolResult(
         tool=name,
         ok=ok,
-        output=output,
+        output=redact(output),
         verified=verified,
         verification_detail=detail,
         llm_calls=0,

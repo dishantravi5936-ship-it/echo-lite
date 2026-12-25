@@ -636,22 +636,24 @@ def _local_allowed_tools(said: str) -> set[str]:
 
 
 def _local_memory_message() -> str:
-    """Keep Windows responsive on a resource-constrained machine."""
+    """Keep Windows responsive using echo_resources admission control."""
     minimum = _int_env("ULTRON_MIN_RAM_MB", 0)
     if not minimum:
         return ""
+    from ultron.server import echo_resources
     import psutil
-    available = psutil.virtual_memory().available // 2**20
-    if available >= minimum:
+    available = psutil.virtual_memory().available / 2**20
+    loaded = False
+    if available < minimum:
+        try:
+            running = httpx.get(f"{LOCAL_URL}/api/ps", timeout=2).json().get("models", [])
+        except (httpx.HTTPError, ValueError):
+            running = []
+        loaded = any(m.get("name") == LOCAL_MODEL for m in running)
+    allowed, reason = echo_resources.can_admit("local_inference", model_warm=loaded, ram_available_mb=available)
+    if allowed:
         return ""
-    try:
-        running = httpx.get(f"{LOCAL_URL}/api/ps", timeout=2).json().get("models", [])
-    except (httpx.HTTPError, ValueError):
-        running = []
-    loaded = any(m.get("name") == LOCAL_MODEL for m in running)
-    if loaded and available >= 1024:
-        return ""
-    return f"Available memory is low ({available} MB). Please close an unused application and try again. I can still open apps and answer simple commands."
+    return f"{reason} Please close an unused application and try again. I can still open apps and answer simple commands."
 
 
 def _skip_dead_omniroute(url: str, headers: dict[str, str]) -> bool:
@@ -688,9 +690,14 @@ def _local_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | 
         return {"role": "assistant", "content": message}
     try:
         from ultron.server import echo_resources
-        with echo_resources.track_inference(LOCAL_MODEL):
-            _BRAIN["provider"] = "ollama"
-            return (yield from _local_stream_impl(messages, tools))
+        with echo_resources.vram_slot("llm") as got_slot:
+            if not got_slot:
+                message = "GPU VRAM is busy with another task right now. Please wait a moment and try again."
+                yield message
+                return {"role": "assistant", "content": message}
+            with echo_resources.track_inference(LOCAL_MODEL):
+                _BRAIN["provider"] = "ollama"
+                return (yield from _local_stream_impl(messages, tools))
     finally:
         _LOCAL_INFERENCE_LOCK.release()
 
@@ -2289,11 +2296,56 @@ def echo_set_settings(req: _EchoSettingsRequest, request: Request):
 def echo_get_resources(request: Request):
     _check(request)
     _local_only(request)
-    from ultron.server import echo_resources
+    from ultron.server import echo_actions, echo_planner, echo_resources
     return {
         **echo_resources.snapshot(),
         "cuda": echo_resources.cuda_capabilities(),
+        "active_task": echo_planner.active_task(),
+        "last_task": echo_planner.last_task(),
+        "last_route": echo_actions.last_route(),
     }
+
+
+@ultron_router.get("/v1/echo/task")
+def echo_get_task(request: Request):
+    _check(request)
+    _local_only(request)
+    from ultron.server import echo_actions, echo_planner
+    return {
+        "active_task": echo_planner.active_task(),
+        "last_task": echo_planner.last_task(),
+        "last_route": echo_actions.last_route(),
+    }
+
+
+@ultron_router.get("/v1/echo/memory")
+def echo_get_memory(request: Request, limit: int = 50):
+    _check(request)
+    _local_only(request)
+    from ultron.server import echo_memory
+    return echo_memory.get_live_memory().inspect_all(limit=limit)
+
+
+@ultron_router.delete("/v1/echo/memory/{kind}/{item_id}")
+def echo_delete_memory(kind: str, item_id: str, request: Request):
+    _check(request)
+    _local_only(request)
+    from ultron import owner_lock
+    if owner_lock.locked() and not owner_lock.owner_ok.get():
+        raise HTTPException(403, "Owner lock is enabled.")
+    from ultron.server import echo_memory
+    mem = echo_memory.get_live_memory()
+    if kind == "pref":
+        deleted = mem.delete_pref(item_id)
+    elif kind == "note" and item_id.isdigit():
+        deleted = mem.delete_note(int(item_id))
+    elif kind == "fact" and item_id.isdigit():
+        deleted = mem.delete_fact(int(item_id))
+    else:
+        raise HTTPException(400, "Invalid memory kind or identifier.")
+    if not deleted:
+        raise HTTPException(404, "Memory entry not found.")
+    return {"ok": True, "deleted": item_id, "kind": kind}
 
 
 @ultron_router.get("/v1/echo/gemini-health")

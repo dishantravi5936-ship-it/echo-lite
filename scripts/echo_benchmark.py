@@ -53,13 +53,20 @@ def run_benchmark(n: int = 10) -> dict:
     results = {}
     with tempfile.TemporaryDirectory() as tmp:
         echo_tools._WORKSPACE = Path(tmp)
+        counter = {"w": 0}
+
+        def _write_fresh():
+            counter["w"] += 1
+            return echo_tools.execute("write_file", {"filename": f"bench-{counter['w']}.txt", "content": "ECHO benchmark payload"})
+
         try:
+            echo_tools.execute("write_file", {"filename": "bench-read.txt", "content": "ECHO benchmark payload"})
             for name, fn in [
                 ("intent_classify", lambda: echo_planner.classify_intent("Open Chrome and search YouTube for CUDA optimization")),
                 ("tool_arithmetic", lambda: echo_tools.execute("arithmetic", {"left": 12, "op": "plus", "right": 30})),
                 ("tool_create_folder", lambda: echo_tools.execute("create_folder", {"name": "bench-dir"})),
-                ("tool_write_file", lambda: echo_tools.execute("write_file", {"filename": "bench.txt", "content": "ECHO benchmark payload"})),
-                ("tool_read_file", lambda: echo_tools.execute("read_file", {"filename": "bench.txt"})),
+                ("tool_write_file", _write_fresh),
+                ("tool_read_file", lambda: echo_tools.execute("read_file", {"filename": "bench-read.txt"})),
                 ("tool_system_status", lambda: echo_tools.execute("system_status", {})),
             ]:
                 timing, ok_rate, ver_rate = _bench(fn, n=n)

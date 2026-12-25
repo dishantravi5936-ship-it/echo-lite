@@ -114,3 +114,32 @@ Measured on Windows 11 (`10.0.26200`), Python `3.12.16`, RTX 3050 6GB (`0 / 6,14
 | `tool_system_status` | 10 | 39.147 | 0.213 | 388.625 | 1.0 | 1.0 | 0 |
 
 Note: `launch-echo.cmd` already caps `ULTRON_NUM_CTX=3072` (well below the 8,192 cap recommended in the independent audit) and `ULTRON_LOCAL_KEEP_ALIVE=20s`. Also confirmed `kokoro 0.9.4` and `openwakeword` are **already installed** in `.venv`.
+
+## Milestone 1 after-integration benchmarks — 2026-12-25
+
+Measured on Windows 11 (`10.0.26200`), Python `3.12.16`, RTX 3050 6GB Laptop GPU (`0 / 6,144 MiB` VRAM used, `6,001 MiB` free, `vram_owner=""`), host RAM `2,949–2,989 / 15,599 MiB` free (`pressure_level: ok`, `recommended_backend: cuda`).
+
+### `python -m benchmarks.run` (M0 before → M1 after)
+
+| Scenario | Router ms (before → after) | Exec ms (before → after) | Verify ms (before → after) | Total ms (before → after) | LLM Calls | Verified |
+| --- | --- | --- | --- | --- | ---: | --- |
+| `open_notepad` | `0.122 → 0.168` | `149.819 → 154.501` | `0.015 → 0.032` | `180.179 → 187.716` | 0 | `true` |
+| `chrome_youtube_search` *(route-only)* | `0.092 → 0.097` | `0.004 → 0.004` | `0.0 → 0.0` | `0.178 → 0.219` | 0 | `true` |
+| `arithmetic` | `0.139 → 0.138` | `0.062 → 11.532`* | `0.0 → 0.0` | `0.235 → 11.832`* | 0 | `true` |
+| `file_roundtrip` | `0.103 → 0.139` | `15.283 → 19.16` | `0.0 → 0.0` | `20.235 → 24.372` | 0 | `true` (`sha256_match=True`) |
+
+*First-call `arithmetic` latency reflects one-time cold import of `owner_lock` and `ultron_safety` inside the new `echo_tools.execute()` Guardian gate; steady-state median in `echo_benchmark.py` is `0.147 ms`.
+
+### `scripts/echo_benchmark.py -n 10` (18 registered tools, M0 → M1 median ms)
+
+| Tool / Benchmark | n | Avg (ms) | Median (M0 → M1 ms) | P95 (ms) | OK / Verified | LLM Calls |
+| --- | ---: | ---: | --- | ---: | --- | ---: |
+| `intent_classify` | 10 | 0.002 | `0.002 → 0.001` | 0.009 | `1.0 / 1.0` | 0 |
+| `tool_arithmetic` | 10 | 0.163 | `0.016 → 0.147` | 0.235 | `1.0 / 1.0` | 0 |
+| `tool_create_folder` | 10 | 0.915 | `0.771 → 0.855` | 1.512 | `1.0 / 1.0` | 0 |
+| `tool_write_file` (fresh + SHA-256 + overwrite guard) | 10 | 2.519 | `2.036 → 2.377` | 3.242 | `1.0 / 1.0` | 0 |
+| `tool_read_file` | 10 | 1.463 | `1.307 → 1.439` | 1.843 | `1.0 / 1.0` | 0 |
+| `tool_system_status` | 10 | 0.338 | `0.108 → 0.296` | 0.679 | `1.0 / 1.0` | 0 |
+
+- **Planner overhead (`echo_planner.execute_plan`, `n=20`, no-op step)**: `avg=0.0235 ms`, **`median=0.0093 ms`**, `p95=0.0268 ms`.
+- **Memory footprint**: benchmark harness `44 → 45 MiB` RSS / `33 MiB` private; full live acceptance process (FastAPI + Playwright Chrome worker before close) `57 → 265 MiB` RSS / `44 → 592 MiB` private; host RAM `2,989 → 2,885 MiB` free; GPU `0 / 6,144 MiB` used (`6,001 MiB` free).

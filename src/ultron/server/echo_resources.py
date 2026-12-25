@@ -183,6 +183,7 @@ def snapshot(force_gpu: bool = False) -> dict:
     with _LOCK:
         active = _ACTIVE_INFERENCES
         model = _ACTIVE_MODEL
+        owner = _VRAM_OWNER
     return {
         "ram_total_mb": round(vm.total / 2**20),
         "ram_available_mb": round(avail_mb),
@@ -193,6 +194,7 @@ def snapshot(force_gpu: bool = False) -> dict:
         "pressure_level": pressure_level(avail_mb),
         "active_inferences": active,
         "active_model": model,
+        "vram_owner": owner,
         "recommended_backend": recommend_backend(gpu["vram_free_mb"], avail_mb),
     }
 
