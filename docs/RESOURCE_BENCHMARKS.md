@@ -143,3 +143,18 @@ Measured on Windows 11 (`10.0.26200`), Python `3.12.16`, RTX 3050 6GB Laptop GPU
 
 - **Planner overhead (`echo_planner.execute_plan`, `n=20`, no-op step)**: `avg=0.0235 ms`, **`median=0.0093 ms`**, `p95=0.0268 ms`.
 - **Memory footprint**: benchmark harness `44 → 45 MiB` RSS / `33 MiB` private; full live acceptance process (FastAPI + Playwright Chrome worker before close) `57 → 265 MiB` RSS / `44 → 592 MiB` private; host RAM `2,989 → 2,885 MiB` free; GPU `0 / 6,144 MiB` used (`6,001 MiB` free).
+
+## Milestone 2 voice, browser & cancellation benchmarks — 2026-12-25
+
+Measured on Windows 11 (`10.0.26200`), Python `3.12.16`, RTX 3050 6GB Laptop GPU (`0 / 6,144 MiB` VRAM used, `6,001 MiB` free, `ollama ps` empty), host RAM `2,714–2,928 / 15,599 MiB` free.
+
+- **TTS** (full breakdown in [TTS_BENCH.md](file:///d:/echo-lite/docs/TTS_BENCH.md)):
+  - **Windows SAPI** offline: cold init `791.3 ms`; warm median short **`73.6 ms`**, medium **`92.2 ms`**, long **`147.4 ms`** (`~100%` single-core CPU burst, RSS `278–280 MiB`).
+  - **ElevenLabs Matilda** full WAV: median short `2,693.8 ms`, medium `1,529.9 ms`, long `11,270.5 ms`.
+  - **ElevenLabs Matilda** PCM stream (`pcm_s16le_24000_mono`): median TTFA short **`1,421.4 ms`**, medium **`1,228.5 ms`**, long **`523.6 ms`** (**21.5× faster TTFA** on long text; total `1,775.4–2,749.4 ms`, 26–193 chunks, RSS `287.1 MiB`).
+  - **Kokoro 0.9.4**: **BLOCKED** (0-byte `.incomplete` blob in HF cache; no weights downloaded).
+- **Speech cancellation (`SpeechSessionManager`, `n=50`)**: **`p50=0.002 ms`**, **`p95=0.006 ms`**, **`worst=0.013 ms`** (target `< 300 ms`).
+- **Live Gemini health (`gemini-3.1-flash-lite`)**: HTTP 200, **`639 ms`**, 42 models available.
+- **Live Playwright Chrome vs Edge (14 checks each, post-SPA-fix)**:
+  - Chrome: YouTube search `3,510 ms`, first result `510 ms`, play/verify `3,271 ms` (playback advancing), tab switch `31 ms`, identity `29–37 ms`, recovery `2,086 ms`.
+  - Edge: YouTube search `9,780 ms`, first result `735 ms`, play/verify `12,775 ms` (video reached; pre-roll ad honestly reported unverified), tab switch `38 ms`, identity `19–20 ms`, recovery `2,132 ms`.

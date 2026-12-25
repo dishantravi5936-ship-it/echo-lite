@@ -207,14 +207,15 @@ async function* streamTokens(url: string, body: object, signal: AbortSignal, hea
   }
 }
 
-/** Ultron's voice from the local server (deep neural voice + metallic effect). */
-async function ultronSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
+/** ECHO voice from the local server (returns null when muted/DND via HTTP 204). */
+async function ultronSpeech(text: string, signal?: AbortSignal): Promise<Blob | 'muted'> {
   const r = await fetch(hub() + '/v1/ultron/speak', {
     method: 'POST',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify({ text: text.slice(0, 1500) }),
     signal,
   });
+  if (r.status === 204) return 'muted';
   if (!r.ok) throw new Error(`voice ${r.status}`);
   return r.blob();
 }
@@ -941,7 +942,7 @@ export function UltronPage() {
         playing = playing.then(async () => {
           if (runId !== runIdRef.current) return;
           const blob = await audio;
-          if (runId !== runIdRef.current) return;
+          if (runId !== runIdRef.current || blob === 'muted') return;
           if (phaseRef.current !== 'speaking') go('speaking');
           if (engine !== 'browser' && blob) await playKokoro(blob, runId);
           else await playBrowser(clean, runId);
@@ -1089,10 +1090,11 @@ export function UltronPage() {
       for (const part of shown.match(/[^.!?…।]+[.!?…।]*\s*/g) || [shown]) {
         if (runId !== runIdRef.current) return;
         if (s.engine !== 'browser') {
-          const blob = await (s.engine === 'ultron'
+          const result = await (s.engine === 'ultron'
             ? ultronSpeech(part)
             : synthesizeSpeech(part, { voiceId: s.kokoroVoice, speed: s.rate })).catch(() => null);
-          if (blob) await playKokoro(blob, runId);
+          if (result === 'muted') continue;
+          if (result) await playKokoro(result, runId);
           else await playBrowser(part, runId);
         } else await playBrowser(part, runId);
       }

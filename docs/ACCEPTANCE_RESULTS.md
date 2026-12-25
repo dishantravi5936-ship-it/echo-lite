@@ -212,3 +212,33 @@ The owner reported legacy Ultron and weather examples and a loop between pages f
   - **E. `"Open Chrome, search for Python tutorials, and tell me the first result."`**: **PARTIAL on fresh Google tab** (`2,597.5 ms`, `2/2 steps`: Step 2 honestly returned `"No search results are available yet"` because Google redirected off `/search` — patched `echo_actions.py` to report `actual.path != "/search"` as `ok=False`). **PASS on YouTube / active YouTube tab**: `3,928.8 ms` (`2/2 steps`, `llm_calls=0`, Result 1: `"Python Tutorial for Beginners - Full Course (with Notes & Practice Questions)"`) and `2,276.9 ms` (`2/2 steps`, `llm_calls=0` on active YouTube tab).
   - **F. `"Stop the current task."`**: **PASS** (`57.3 ms`, `router=0.041 ms`, `llm_calls=0`, `"No active task was running; cancel signal set."`; `POST /v1/echo/cancel` HTTP 200 `{'ok': True, 'cancelled_task': False}`).
   - **Live HUD API verification**: `GET /v1/echo/resources` returned `ram_available_mb=2970`, `vram_free_mb=6001`, `vram_owner=""`, `last_route`, `last_task`; `GET /v1/echo/memory` confirmed `D:\echo-lite-config\ultron.db`, `fts5_enabled=true`, legacy `facts=2` preserved, `recent_tasks=5`.
+
+## Milestone 2: Voice Performance, Browser Reliability & Desktop Qualification — 2026-12-25
+
+- **Base checkpoint**: `c99fef8` (`echo-lite-development`; `D:\echo` untouched at `d4a1d45`).
+- **Pre-existing dirty files preserved (not staged)**: `configure-cloud.cmd`, `frontend/tsconfig.tsbuildinfo`.
+
+| Requirement | Target | Measured / Status | Evidence Level |
+| --- | --- | --- | --- |
+| Local TTS (SAPI) | Offline functional | **PASS** — cold init `791.3 ms`; warm short `73.6 ms`, med `92.2 ms`, long `147.4 ms` | Live-benchmarked |
+| Local TTS (Kokoro 0.9.4) | Offline functional | **BLOCKED** — only `config.json` + 0-byte `.incomplete` blob in HF cache (no download performed) | Checked on disk |
+| Cloud TTS (ElevenLabs Matilda) | Functional w/ fallback | **PASS** — `/stream` (`pcm_s16le_24000_mono`), SAPI offline fallback | Live-benchmarked |
+| Local first audio | `< 1,000 ms` | **PASS** — `73.6–147.4 ms` warm SAPI (`791.3 ms` cold) | Live-benchmarked |
+| Cloud first audio | `< 2,500 ms` | **PASS** — `523.6 ms` long / `1,228.5 ms` med / `1,421.4 ms` short (vs `11,270.5 ms` full WAV) | Live-benchmarked |
+| Speech cancellation | `< 300 ms` | **PASS** — `SpeechSessionManager` `n=50`: `p50=0.002 ms`, `p95=0.006 ms`, `worst=0.013 ms` (audible cutoff: **OWNER TEST REQUIRED**) | Unit + live benchmark |
+| Chrome navigation | Live verified | **PASS** — 14/14 checks (`search=3.5 s`, `play_first=3.3 s` advancing, `tabs`, `back/forward/reload`, `identity`, `recovery=2.1 s`) | Live desktop tested |
+| Edge navigation | Live verified | **PASS (root cause fixed)** — YouTube SPA `pushState` fixed via `wait_for_function` (`search=9.8 s`, `play_first=12.8 s` video reached w/ pre-roll ad honestly unverified, `tabs`, `back/forward/reload`, `identity`, `recovery=2.1 s`) | Live desktop tested |
+| Tab switching & identity | Correct tab verified | **PASS** — Chrome `echo-chrome-profile` (`1/2`) & Edge `echo-edge-profile` (`1/2`) | Live desktop tested |
+| Browser recovery | Owned context recovered | **PASS** — Chrome `2,086 ms`, Edge `2,132 ms` | Live desktop tested |
+| Typed tool integration | Registry + tests | **PASS** — 25 tools in `echo_tools._REGISTRY` (+ `open_app`, `remember`, `set_reminder`, `list_reminders`, `recall`, `observe_window`, `browser_nav`) | Unit + integration tested |
+| Gemini configuration | Single authoritative source | **PASS** — `echo_settings.DEFAULT_GEMINI_MODEL="gemini-3.1-flash-lite"`, removed `"gemini-3.8-flash"` placeholder; live health HTTP 200 (`639 ms`) | Unit + live API tested |
+| Mic OFF / DND / Speaking OFF | Release & suppress | **PASS (automated)** — `Ears._loop()` exits `InputStream` without reading; HTTP 204 muted in `/speak` + `/speak/stream` + HUD `ultronSpeech` (physical handle: **OWNER TEST REQUIRED**) | Unit + integration tested |
+| RAM / VRAM | Actual measurements | **PASS** — idle `2,920 MiB` free RAM, `0 / 6,144 MiB` VRAM; peak benchmark `287 MiB` RSS (`2,714 MiB` free RAM) | Live measured |
+| Security | No regressions | **PASS** — shell/admin blocked on `open_app`, secrets blocked on `remember`/`set_reminder`, `tests/security` green | Unit + integration tested |
+
+- **Automated test results (2026-12-25)**:
+  - **ECHO, M2, and aligned upstream suites (23 files, incl. `test_echo_m2.py`, `test_edge_stand_in.py`, `test_vision_mode.py`)**: **153 passed, 1 skipped, 0 failed** (`9.76 s`).
+  - **`tests/server` + `speech` + `security` + `engine` (`-k "not TestGemmaCppLive"`)**: **1,999 passed, 176 skipped, 4 deselected, 0 failed** (`153.02 s`).
+  - **Frontend Vitest (`frontend`, 32 files)**: **164 passed, 0 failed** (`7.34 s`); Vite production build **PASS** (`1.82 s`).
+  - **Pre-existing non-ECHO blockers unchanged**: 4 `TestGemmaCppLive` (unconfigured optional Kaggle weights) and 50 `openjarvis_rust` (optional Rust extension absent per `AGENTS.md`).
+- **Owner tests still required (cannot be verified automatically)**: audible Matilda streaming playback, physical speaker barge-in/cancellation cutoff, physical Windows microphone handle release on `"Hey ECHO, stop listening"`, taskbar transparent ECHO orb appearance, HUD Settings drawer visual walkthrough, and 1-hour ambient wake-word test.

@@ -111,6 +111,31 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
             worker._echo_last_host = ""
             page.bring_to_front()
             return f"Opened a new tab in {selected.title()}."
+        if operation == "identity":
+            ident = worker.identity(page)
+            return f"Active tab {ident['tab_index']}/{ident['tab_count']} in {ident['browser'].title()} (profile {Path(ident['profile']).name}): {ident['title'] or 'Untitled'} ({ident['url'] or 'about:blank'})."
+        if operation == "back":
+            page.go_back(wait_until="domcontentloaded", timeout=15000)
+            return f"Went back to {(page.title() or page.url)[:80]} in {selected.title()}."
+        if operation == "forward":
+            page.go_forward(wait_until="domcontentloaded", timeout=15000)
+            return f"Went forward to {(page.title() or page.url)[:80]} in {selected.title()}."
+        if operation == "reload":
+            page.reload(wait_until="domcontentloaded", timeout=20000)
+            return f"Reloaded {(page.title() or page.url)[:80]} in {selected.title()}."
+        if operation == "page_info":
+            from ultron.server.ultron_safety import redact
+            body_text = ""
+            if page.url and page.url != "about:blank":
+                try:
+                    body_text = re.sub(r"\s+", " ", page.inner_text("body", timeout=8000)).strip()[:500]
+                except Exception:
+                    body_text = ""
+            ident = worker.identity(page)
+            summary = f"{ident['browser'].title()} tab {ident['tab_index']}/{ident['tab_count']} — Title: {redact(ident['title'] or 'Untitled')}. URL: {redact(ident['url'])}."
+            if body_text:
+                summary += f" Visible text: {redact(body_text)}"
+            return summary
         if operation == "list_tabs":
             pages = list(worker._ctx.pages)
             if not pages:
@@ -224,8 +249,16 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
                     return "Which video should I play? " + " | ".join(title for title, _, _ in candidates[:4])
                 chosen = matches[0]
             title, href, item = chosen
+            expected_v = parse_qs(urlparse(href).query).get("v", [""])[0]
+            item.scroll_into_view_if_needed(timeout=5000)
             item.click(timeout=10000)
-            page.wait_for_url(re.compile(r"https://(?:www\.)?youtube\.com/watch\?"), timeout=15000)
+            # YouTube uses SPA history.pushState navigation; wait for URL/video ID directly
+            # instead of Playwright's default load event (which timed out on Edge).
+            page.wait_for_function(
+                "expected => location.pathname === '/watch' && (!expected || new URLSearchParams(location.search).get('v') === expected)",
+                arg=expected_v,
+                timeout=15000,
+            )
             if parse_qs(urlparse(page.url).query).get("v") != parse_qs(urlparse(href).query).get("v"):
                 return "The actual video differs from the selected result. Please check the browser."
             if conv:
@@ -477,9 +510,16 @@ def _execute_tool_call(conv: str, tool_name: str, args: dict, said: str, run_too
         "set_mode", "set_mic", "set_dnd", "set_speaking",
         "create_folder", "read_file", "rename_file", "move_file", "find_file",
         "arithmetic", "system_status", "cancel_task", "delete_guard",
+        "remember", "set_reminder", "list_reminders", "recall", "observe_window",
     }:
         with echo_tools.workspace_scope(_WORKSPACE):
-            return echo_tools.execute(tool_name, args)
+            return echo_tools.execute(tool_name, args, runner=run_tool, conv=conv, said=said)
+
+    if tool_name in {"open_app", "focus_window"}:
+        name = str(args.get("name", ""))
+        if name.lower() in {"chrome", "edge"}:
+            echo_settings.update(browser=name.lower())
+        return echo_tools.execute("open_app", {"name": name}, runner=run_tool, conv=conv, said=said)
 
     if tool_name == "browser_search":
         site = args.get("site", "search")
@@ -522,6 +562,8 @@ def _execute_tool_call(conv: str, tool_name: str, args: dict, said: str, run_too
         return _wrap_result(tool_name, _browser_job("tab", browser=browser), duration_ms=int((time.perf_counter() - t0) * 1000))
     if tool_name == "list_results":
         return _wrap_result(tool_name, _browser_job("list_results"), duration_ms=int((time.perf_counter() - t0) * 1000))
+    if tool_name == "browser_nav":
+        return echo_tools.execute("browser_nav", args)
     if tool_name == "first_result":
         return _wrap_result(tool_name, _browser_job("first_result", str(args.get("target", "first"))), duration_ms=int((time.perf_counter() - t0) * 1000))
 
@@ -570,24 +612,6 @@ def _execute_tool_call(conv: str, tool_name: str, args: dict, said: str, run_too
         return _wrap_result(tool_name, answer, detail="settings_status")
     if tool_name == "ask_gemini":
         return _wrap_result(tool_name, echo_settings.public_reason(str(args.get("prompt", ""))), detail="public_gemini", duration_ms=int((time.perf_counter() - t0) * 1000))
-    if tool_name in {"open_app", "focus_window"}:
-        name = str(args.get("name", ""))
-        if name.lower() in {"chrome", "edge"}:
-            echo_settings.update(browser=name.lower())
-        out = run_tool(conv, "open_app", {"name": name}, said)
-        return _wrap_result(tool_name, str(out), detail="delegated_run_tool", duration_ms=int((time.perf_counter() - t0) * 1000))
-    if tool_name == "remember":
-        out = run_tool(conv, "remember", {"fact": str(args.get("fact", ""))}, said)
-        return _wrap_result(tool_name, str(out), detail="delegated_run_tool", duration_ms=int((time.perf_counter() - t0) * 1000))
-    if tool_name == "set_reminder":
-        out = run_tool(conv, "set_reminder", args, said)
-        return _wrap_result(tool_name, str(out), detail="delegated_run_tool", duration_ms=int((time.perf_counter() - t0) * 1000))
-    if tool_name == "list_reminders":
-        out = run_tool(conv, "list_reminders", {}, said)
-        return _wrap_result(tool_name, str(out), detail="delegated_run_tool")
-    if tool_name == "recall":
-        out = run_tool(conv, "recall", {}, said)
-        return _wrap_result(tool_name, str(out), detail="delegated_run_tool")
     if tool_name == "recent_tasks":
         from ultron.server import echo_memory
         tasks = echo_memory.get_live_memory().recent_tasks(5)
@@ -596,11 +620,6 @@ def _execute_tool_call(conv: str, tool_name: str, args: dict, said: str, run_too
         return _wrap_result(tool_name, "Recent tasks: " + " | ".join(f"{t['command']} ({'ok' if t['ok'] else 'blocked/failed'})" for t in tasks), detail=f"count={len(tasks)}")
     if tool_name == "visual_window":
         return _wrap_result(tool_name, visual_window(), detail="opt_in_vision", duration_ms=int((time.perf_counter() - t0) * 1000))
-    if tool_name == "observe_window":
-        try:
-            return _wrap_result(tool_name, observe_window(bool(args.get("read_text", False)), conv=conv), detail="uia_observation", duration_ms=int((time.perf_counter() - t0) * 1000))
-        except Exception as exc:
-            return _wrap_result(tool_name, f"Active-window observation failed ({type(exc).__name__}).", ok=False, verified=False, detail=type(exc).__name__)
     if tool_name == "click_control":
         target = re.sub(r"^(?:visible control|button)\s+", "", str(args.get("target", "")), flags=re.I)
         if target.lower() in {"search box", "search field"}:

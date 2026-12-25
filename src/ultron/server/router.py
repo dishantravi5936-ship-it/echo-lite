@@ -267,6 +267,31 @@ _LAYER1_RULES: list[tuple[str, re.Pattern[str], Any]] = [
         lambda _m: ToolCall(name="list_results"),
     ),
     (
+        "browser_back",
+        re.compile(r"^(?:go back|browser back|previous page)$", re.I),
+        lambda _m: ToolCall(name="browser_nav", args={"action": "back"}),
+    ),
+    (
+        "browser_forward",
+        re.compile(r"^(?:go forward|browser forward|next page)$", re.I),
+        lambda _m: ToolCall(name="browser_nav", args={"action": "forward"}),
+    ),
+    (
+        "browser_reload",
+        re.compile(r"^(?:reload|refresh)(?: the| this)?(?: page| tab| browser)?$", re.I),
+        lambda _m: ToolCall(name="browser_nav", args={"action": "reload"}),
+    ),
+    (
+        "browser_identity",
+        re.compile(r"^(?:which tab is active|active tab|current tab|browser identity)$", re.I),
+        lambda _m: ToolCall(name="browser_nav", args={"action": "identity"}),
+    ),
+    (
+        "browser_page_info",
+        re.compile(r"^(?:read (?:this|the) page|page info|page title|what page is open)$", re.I),
+        lambda _m: ToolCall(name="browser_nav", args={"action": "page_info"}),
+    ),
+    (
         "create_folder",
         re.compile(r"^create (?:a )?(?:test )?folder (?:called |named )?([\w .-]{1,80})$", re.I),
         lambda m: ToolCall(name="create_folder", args={"name": m[1].strip()}),

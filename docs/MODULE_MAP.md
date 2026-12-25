@@ -1,6 +1,6 @@
 # ECHO Lite — Module Map (R0-1)
 
-Branch: `echo-lite-development` · Checkpoints verified: `6e73f7f`, `4ad7e7b`, `37a7e6d`, `eedb14c`, `bd85fa8`, `59dd457`, `915c9fa` (M1 core integration applied on top of `915c9fa`).
+Branch: `echo-lite-development` · Checkpoints verified: `6e73f7f`, `4ad7e7b`, `37a7e6d`, `eedb14c`, `bd85fa8`, `59dd457`, `915c9fa`, `c99fef8` (M2 voice streaming, browser reliability & tool integration applied on top of `c99fef8`).
 
 ## 1. Functional Areas & Actual File Paths
 
@@ -10,7 +10,8 @@ Branch: `echo-lite-development` · Checkpoints verified: `6e73f7f`, `4ad7e7b`, `
 | **FastAPI Server & Routes** | `src/ultron/server/ultron_brain.py`, `src/ultron/server/app.py` | `@ultron_router` (38 routes incl. `/v1/ultron/reply`, `/v1/ultron/reply/stream`, `/v1/ultron/speak`, `/v1/ultron/events`, `/v1/echo/*`) |
 | **Intent Router (T1-1)** | `src/ultron/server/router.py` | `IntentRouter.route(text) -> RouteDecision` (**live-wired** in `echo_actions.py`; Layer 1 deterministic + read-only safety-guarded Layer 2, zero LLM calls on action path) |
 | **Bounded Planner (Phase 1)** | `src/ultron/server/echo_planner.py` | `classify_intent()`, `split_steps()`, `requires_approval()`, `execute_plan()`, `cancel_active()`, `active_task()`, `last_task()` (**live-wired** for ASSIST/EXECUTE + `/v1/echo/cancel` + `/v1/echo/task`) |
-| **Typed Tool Registry (T1-2)** | `src/ultron/server/echo_tools.py` | 18 Pydantic-validated tools (`extra="forbid"`), Guardian risk/approval + `owner_lock` gate, `workspace_scope()`, SHA-256 + overwrite guard, `ToolResult`, `json_schemas()` (**live-wired** via `echo_actions._execute_tool_call()`) |
+| **Typed Tool Registry (T1-2)** | `src/ultron/server/echo_tools.py` | 25 Pydantic-validated tools (`extra="forbid"`, incl. `open_app`, `remember`, `set_reminder`, `list_reminders`, `recall`, `observe_window`, `browser_nav`), Guardian risk/approval + `owner_lock` + shell/secret gates, `workspace_scope()`, SHA-256 + overwrite guard, `ToolResult`, `json_schemas()` |
+| **Speech Session & Streaming** | `src/ultron/speech/session.py`, `src/ultron/speech/elevenlabs_tts.py` | `SpeechSessionManager` (authoritative active session, abort hooks, stale-chunk rejection), `split_sentences()`, `ElevenLabsTTSBackend.synthesize_stream()` (`pcm_s16le_24000_mono`) |
 | **Deterministic Action Handler** | `src/ultron/server/echo_actions.py` | `execute_routed() -> ToolResult | None`, `handle()`, `last_route()`, `_browser_job()` (`_ACTIVE_CONV` ContextVar + `actual.path != "/search"` honesty check), `observe_window()`, `visual_window()` |
 | **Screen Context & Memory** | `src/ultron/server/echo_context.py`, `src/ultron/server/echo_memory.py` | `ContextStore` (browser result + screen context + reference resolution, **live-wired**), `LiveEchoMemory` (`ultron.db` `echo_*` tables + SQLite **FTS5**, **live-wired** via `/v1/echo/memory`) |
 | **Desktop / Windows Automation** | `src/ultron/server/pc_control.py`, `src/ultron/server/desktop_control.py` | `pc_control.run("open_app", ...)`, `desktop_control.focus()`, `calculator_display()`, `_snapshot()` |
@@ -26,7 +27,7 @@ Branch: `echo-lite-development` · Checkpoints verified: `6e73f7f`, `4ad7e7b`, `
 
 - **Conversation**: `POST /v1/ultron/reply`, `POST /v1/ultron/reply/stream`, `GET/POST /v1/ultron/history`, `GET /v1/ultron/events`
 - **ECHO Control & Telemetry**: `POST /v1/echo/stop`, `POST /v1/echo/cancel`, `POST /v1/echo/quit`, `GET/POST /v1/echo/settings`, `GET /v1/echo/resources` (incl. `vram_owner`, `active_task`, `last_task`, `last_route`), `GET /v1/echo/task`, `GET /v1/echo/memory`, `DELETE /v1/echo/memory/{kind}/{item_id}`, `GET /v1/echo/gemini-health`, `GET /v1/echo/voices`, `POST /v1/echo/voice-preview`
-- **Speech & Voice ID**: `POST /v1/ultron/speak`, `GET/POST/DELETE /v1/ultron/voice`, `POST /v1/ultron/voice/check`
+- **Speech & Voice ID**: `POST /v1/ultron/speak`, `POST /v1/ultron/speak/stream`, `GET/POST/DELETE /v1/ultron/voice`, `POST /v1/ultron/voice/check`
 - **Desktop / Modes**: `GET /v1/ultron/apps`, `GET /v1/ultron/actions`, `POST /v1/ultron/vision`, `POST /v1/ultron/pilot`, `POST /v1/ultron/sentinel`, `GET /v1/ultron/stats`
 
 ## 3. End-to-End Request Traces

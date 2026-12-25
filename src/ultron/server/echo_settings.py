@@ -12,6 +12,7 @@ import httpx
 
 from ultron.core.paths import get_config_dir
 
+DEFAULT_GEMINI_MODEL = "gemini-3.1-flash-lite"
 _CONFIG = get_config_dir() / "echo-settings.json"
 _LOCK = threading.Lock()
 _DEFAULTS = {
@@ -112,6 +113,7 @@ def status() -> dict:
         **get(),
         "gemini_configured": bool(key("GEMINI_API_KEY")),
         "elevenlabs_configured": bool(key("ELEVENLABS_API_KEY")),
+        "gemini_default_model": DEFAULT_GEMINI_MODEL,
         "local_model": os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "qwen3.5:4b"),
         "active_provider": brain_state.get("provider", "ollama"),
         "active_model": brain_state.get("model", os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "qwen3.5:4b")),
@@ -368,8 +370,8 @@ def public_reason(prompt: str) -> str:
         return f"Gemini unavailable{reason}. Local fallback: {local}"
 
 
-def online_speech(text: str, preview: bool = False) -> bytes | None:
-    """Cloud speech is restricted to an explicitly public answer or fixed preview."""
+def _consume_approved_speech(text: str, *, preview: bool = False) -> str | None:
+    """Return approved text for cloud speech if policy permits, else None."""
     config = get()
     if config["mode"] != "hybrid" or not config["online_voice"]:
         return None
@@ -377,13 +379,23 @@ def online_speech(text: str, preview: bool = False) -> bytes | None:
         return None
     if config.get("dnd", False) and not preview:
         return None
-    text = text.strip()
     if preview:
-        text = "Hello. I am ECHO, your personal desktop assistant. How may I help you today?"
-    else:
-        with _LOCK:
-            if _APPROVED_SPEECH.pop(text, 0) < time.monotonic():
-                return None
+        return "Hello. I am ECHO, your personal desktop assistant. How may I help you today?"
+    cleaned = text.strip()
+    if not cleaned:
+        return None
+    with _LOCK:
+        if _APPROVED_SPEECH.pop(cleaned, 0) < time.monotonic():
+            return None
+    return cleaned
+
+
+def online_speech(text: str, preview: bool = False) -> bytes | None:
+    """Cloud speech is restricted to an explicitly public answer or fixed preview."""
+    approved = _consume_approved_speech(text, preview=preview)
+    if approved is None:
+        return None
+    config = get()
     from ultron.speech.elevenlabs_tts import ElevenLabsTTSBackend
     token = key("ELEVENLABS_API_KEY")
     if not token:
@@ -394,7 +406,7 @@ def online_speech(text: str, preview: bool = False) -> bytes | None:
             model="eleven_flash_v2_5",
             voice_id=config["voice_id"],
         ).synthesize(
-            text,
+            approved,
             output_format="wav",
             speed=float(config.get("voice_speed", 1.0)),
             stability=float(config.get("voice_stability", 0.5)),
@@ -406,3 +418,37 @@ def online_speech(text: str, preview: bool = False) -> bytes | None:
         return result.audio
     except (RuntimeError, ValueError):
         return None
+
+
+def online_speech_stream(
+    text: str,
+    *,
+    preview: bool = False,
+    cancel_event=None,
+    on_response=None,
+):
+    """Stream raw 24 kHz 16-bit mono PCM chunks for an approved public utterance.
+
+    Returns an iterator of bytes chunks, or None when cloud streaming is not permitted/configured.
+    """
+    approved = _consume_approved_speech(text, preview=preview)
+    if approved is None:
+        return None
+    config = get()
+    token = key("ELEVENLABS_API_KEY")
+    if not token:
+        return None
+    from ultron.speech.elevenlabs_tts import ElevenLabsTTSBackend
+    backend = ElevenLabsTTSBackend(
+        api_key=token,
+        model="eleven_flash_v2_5",
+        voice_id=config["voice_id"],
+    )
+    return backend.synthesize_stream(
+        approved,
+        speed=float(config.get("voice_speed", 1.0)),
+        stability=float(config.get("voice_stability", 0.5)),
+        similarity_boost=float(config.get("voice_similarity", 0.75)),
+        cancel_event=cancel_event,
+        on_response=on_response,
+    )

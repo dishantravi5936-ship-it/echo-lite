@@ -260,6 +260,22 @@ class _Worker:
             active = self._active = pages[-1] if pages else self._ctx.new_page()
         return active
 
+    def identity(self, page: Any = None) -> dict[str, Any]:
+        """Distinguish browser, profile, window/context, and active tab."""
+        pages = list(self._ctx.pages) if self._ctx is not None else []
+        active = page or getattr(self, "_active", None)
+        idx = pages.index(active) + 1 if active in pages else 0
+        browser = getattr(self, "_selected_browser", None) or "default"
+        profile = str(get_config_dir() / f"echo-{browser}-profile") if browser != "default" else str(PROFILE_DIR)
+        return {
+            "browser": browser,
+            "profile": profile,
+            "tab_index": idx,
+            "tab_count": len(pages),
+            "url": active.url if active is not None and not active.is_closed() else "",
+            "title": (active.title() if active is not None and not active.is_closed() else ""),
+        }
+
     def _loop(self) -> None:
         while True:
             fn, done = self._jobs.get()

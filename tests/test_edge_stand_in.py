@@ -19,11 +19,12 @@ def test_edge_stand_in(monkeypatch, binary, want):
     assert desktop_control._edge_or_stand_in() == want
 
 
-def test_window_lookup_for_edge_looks_for_brave(monkeypatch):
+def test_window_lookup_for_edge_targets_edge_explicitly(monkeypatch):
+    # Per commit 50e823a, explicit "Edge" window lookups never silently redirect to Brave.
     looked: list[tuple[str, str]] = []
     monkeypatch.setattr(desktop_control, "_edge_or_stand_in", lambda: "brave")
     monkeypatch.setattr(
         desktop_control, "_find_hwnd", lambda want, alias: looked.append((want, alias))
     )
     desktop_control._window("Edge")
-    assert looked == [("brave", "brave")]
+    assert looked == [("edge", "msedge")]

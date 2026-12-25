@@ -464,14 +464,23 @@ class Mouth:
         self.last_spoke = 0.0
         self.said: collections.deque = collections.deque(maxlen=8)  # (time, sentence)
         self._sapi = None
+        self._active_stream_resp = None
         from ultron import ultron_voice
+        from ultron.speech.session import get_speech_manager
 
+        self._session_mgr = get_speech_manager()
         if not ECHO_LITE:
             ultron_voice.warm()  # so the first reply isn't held up by scipy's import
         threading.Thread(target=self._synth, daemon=True, name="ultron-voice").start()
         threading.Thread(target=self._loop, daemon=True, name="ultron-mouth").start()
 
     def say(self, text: str) -> None:
+        from ultron.speech.session import split_sentences
+        if ECHO_LITE:
+            for chunk in split_sentences(text):
+                if re.search(r"[a-z0-9]", chunk, re.I):
+                    self.q.put((self.gen, chunk))
+            return
         if re.search(r"[a-z0-9]", text, re.I):
             self.q.put((self.gen, text))
 
@@ -479,6 +488,13 @@ class Mouth:
         import sounddevice as sd
 
         self.gen += 1
+        self._session_mgr.cancel()
+        resp, self._active_stream_resp = self._active_stream_resp, None
+        if resp is not None:
+            try:
+                resp.close()
+            except Exception:
+                pass
         try:
             sd.stop()
         except Exception:
@@ -508,10 +524,80 @@ class Mouth:
         if self._sapi is None:
             self._sapi = comtypes.client.CreateObject("SAPI.SpVoice")
         self._sapi.Speak(text, 1)  # async
-        while gen == self.gen and not self._sapi.WaitUntilDone(100):
+        while gen == self.gen and not self._sapi.WaitUntilDone(50):
             pass
         if gen != self.gen:
             self._sapi.Speak("", 3)
+
+    def _play_pcm_stream(self, text: str, gen: int) -> bool:
+        """Stream raw 24 kHz 16-bit mono PCM chunks straight to sounddevice output."""
+        import sounddevice as sd
+
+        session = self._session_mgr.start(provider="elevenlabs-stream", text=text)
+        started = time.monotonic()
+        got_audio = False
+        try:
+            with httpx.stream(
+                "POST",
+                f"{API}/v1/ultron/speak/stream",
+                json={"text": text[:1500]},
+                timeout=httpx.Timeout(20.0, connect=5.0),
+            ) as response:
+                self._active_stream_resp = response
+                session.add_abort_hook(response.close)
+                if response.status_code == 204:
+                    return True  # muted/DND/cancelled
+                if not response.is_success:
+                    return False
+                provider = response.headers.get("X-ECHO-Speech-Provider", "sapi")
+                if provider == "elevenlabs-stream":
+                    with AUDIO_LOCK:
+                        with sd.RawOutputStream(samplerate=24000, channels=1, dtype="int16") as out:
+                            leftover = b""
+                            for chunk in response.iter_bytes(chunk_size=4096):
+                                if gen != self.gen or session.cancelled:
+                                    return True
+                                if not chunk:
+                                    continue
+                                data = leftover + chunk
+                                even = len(data) - (len(data) % 2)
+                                if even:
+                                    out.write(data[:even])
+                                    got_audio = True
+                                leftover = data[even:]
+                    log.info(
+                        "Speech playback %s (elevenlabs-stream, %.2fs)",
+                        "finished" if gen == self.gen else "interrupted",
+                        time.monotonic() - started,
+                    )
+                    return got_audio
+                # Offline SAPI WAV fallback returned by /speak/stream
+                import io
+                import soundfile as sf
+                payload = response.read()
+                if gen != self.gen or session.cancelled or not payload:
+                    return True
+                audio = sf.read(io.BytesIO(payload), dtype="float32")
+                with AUDIO_LOCK:
+                    sd.play(*audio)
+                    while gen == self.gen and not session.cancelled and sd.get_stream().active:
+                        time.sleep(0.03)
+                    if gen != self.gen or session.cancelled:
+                        sd.stop()
+                log.info(
+                    "Speech playback %s (%s, %.2fs)",
+                    "finished" if gen == self.gen else "interrupted",
+                    provider,
+                    time.monotonic() - started,
+                )
+                return True
+        except Exception:
+            if gen != self.gen or session.cancelled:
+                return True
+            return False
+        finally:
+            self._active_stream_resp = None
+            self._session_mgr.finish(session.session_id)
 
     def _synth(self) -> None:
         while True:
@@ -522,19 +608,14 @@ class Mouth:
             provider = "sapi"
             if ECHO_LITE:
                 from ultron.server import echo_settings
-                if echo_settings.get()["mode"] == "hybrid":
-                    self.synth_busy = True
-                    try:
-                        import io
-                        import soundfile as sf
-                        response = httpx.post(f"{API}/v1/ultron/speak", json={"text": text[:1500]}, timeout=25)
-                        if response.is_success:
-                            audio = sf.read(io.BytesIO(response.content), dtype="float32")
-                            provider = response.headers.get("X-ECHO-Speech-Provider", "sapi")
-                    except Exception:
-                        pass
-                    finally:
-                        self.synth_busy = False
+                cfg = echo_settings.get()
+                if cfg.get("dnd") or not cfg.get("speaking_enabled", True):
+                    continue
+                if cfg["mode"] == "hybrid" and cfg.get("online_voice", True):
+                    # Mark for direct chunked PCM streaming inside _loop so first audio plays immediately.
+                    if gen == self.gen:
+                        self.ready.put((gen, text, "stream", "elevenlabs-stream"))
+                    continue
             elif not self.s["private_voice"] and os.environ.get("ULTRON_PRIVATE_VOICE") != "1":
                 try:
                     audio = self._edge(text)
@@ -563,7 +644,11 @@ class Mouth:
                 if gen == self.gen:
                     if ECHO_LITE:
                         log.info("Speech playback started (%s)", provider)
-                    if audio is not None:
+                    if audio == "stream":
+                        if not self._play_pcm_stream(text, gen) and gen == self.gen:
+                            log.warning("Streamed speech unavailable; using SAPI")
+                            self._local(text, gen)
+                    elif audio is not None:
                         try:
                             with AUDIO_LOCK:
                                 sd.play(*audio)
@@ -576,10 +661,13 @@ class Mouth:
                             self._local(text, gen)
                     else:
                         self._local(text, gen)
-                    if ECHO_LITE:
-                        log.info("Speech playback %s (%s, %.2fs)",
-                                 "finished" if gen == self.gen else "interrupted",
-                                 provider, time.monotonic() - started)
+                    if ECHO_LITE and audio != "stream":
+                        log.info(
+                            "Speech playback %s (%s, %.2fs)",
+                            "finished" if gen == self.gen else "interrupted",
+                            provider,
+                            time.monotonic() - started,
+                        )
             except Exception:
                 log.warning("Speaking failed", exc_info=True)
             finally:

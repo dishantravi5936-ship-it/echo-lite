@@ -120,6 +120,12 @@ class BrowserTabsArgs(BaseModel):
     browser: Literal["chrome", "edge", ""] = ""
 
 
+class BrowserNavArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    action: Literal["back", "forward", "reload", "page_info", "identity"]
+    browser: Literal["chrome", "edge", ""] = ""
+
+
 class BrowserYoutubeArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: Literal["play", "pause", "resume", "list_results", "first_result"]
@@ -129,6 +135,27 @@ class BrowserYoutubeArgs(BaseModel):
 class DeleteGuardArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     target: str = Field(min_length=1, max_length=200)
+
+
+class OpenAppArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = Field(min_length=1, max_length=60)
+
+
+class RememberArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    fact: str = Field(min_length=1, max_length=300)
+
+
+class SetReminderArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(min_length=1, max_length=200)
+    in_minutes: int = Field(ge=1, le=525600)
+
+
+class ObserveWindowArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    read_text: bool = False
 
 
 class _RegisteredTool:
@@ -369,6 +396,14 @@ def _tool_browser_tabs(args: BrowserTabsArgs, **_kw):
     return ok, out, ok, f"tab_action={args.action}", {"action": args.action, "target": args.target}
 
 
+@_register("browser_nav", "Navigate back/forward, reload, inspect active tab identity, or extract visible page info in the controlled browser.", BrowserNavArgs, risk="read_only")
+def _tool_browser_nav(args: BrowserNavArgs, **_kw):
+    from ultron.server import echo_actions
+    out = echo_actions._browser_job(args.action, "", args.browser or None)
+    ok = "requires Hybrid mode" not in out and "could not be verified" not in out and "too low" not in out
+    return ok, out, ok, f"nav_action={args.action}", {"action": args.action}
+
+
 @_register("browser_youtube", "Control YouTube playback or inspect visible search results in the controlled Playwright browser.", BrowserYoutubeArgs, risk="reversible")
 def _tool_browser_youtube(args: BrowserYoutubeArgs, **_kw):
     from ultron.server import echo_actions
@@ -388,6 +423,91 @@ def _tool_cancel_task(_args: EmptyArgs, **_kw):
 @_register("delete_guard", "Destructive deletion request gate — always requires explicit owner approval.", DeleteGuardArgs, risk="destructive")
 def _tool_delete_guard(args: DeleteGuardArgs, **_kw):
     return False, f"Deleting '{args.target}' requires explicit owner confirmation. No changes were made.", True, "approval_required", {"target": args.target}
+
+
+@_register("open_app", "Open or focus an approved desktop application (blocks shell/admin tools).", OpenAppArgs, risk="reversible")
+def _tool_open_app(args: OpenAppArgs, *, runner: Callable | None = None, conv: str = "", said: str = "", **_kw):
+    import re
+    if re.search(r"\b(cmd|powershell|terminal|command prompt|regedit|registry|task manager)\b", args.name, re.I):
+        return False, "Shell and system administration windows are disabled.", True, "guardian_blocked_shell", {}
+    if runner is not None:
+        out = str(runner(conv, "open_app", {"name": args.name}, said))
+        ok = "couldn't" not in out.lower() and "disabled" not in out.lower() and "not allowed" not in out.lower()
+        return ok, out, ok, "delegated_run_tool", {"name": args.name}
+    from ultron.server import pc_control
+    out = str(pc_control.run("open_app", {"name": args.name}, said or f"open {args.name}"))
+    ok = "couldn't" not in out.lower() and "not found" not in out.lower()
+    return ok, out, ok, "pc_control_open_app", {"name": args.name}
+
+
+@_register("remember", "Store an explicitly requested non-sensitive fact in existing ultron.db memory.", RememberArgs, risk="reversible")
+def _tool_remember(args: RememberArgs, *, runner: Callable | None = None, conv: str = "", said: str = "", **_kw):
+    from ultron.server.ultron_safety import looks_secret
+    if looks_secret(args.fact):
+        return False, "I don't store passwords, codes or keys. Keep those in a password manager.", True, "secret_blocked", {}
+    if runner is not None:
+        out = str(runner(conv, "remember", {"fact": args.fact}, said or f"remember {args.fact}"))
+        ok = out.startswith("Remembered:")
+        return ok, out, ok, "delegated_run_tool", {"fact_len": len(args.fact)}
+    from ultron.server import assistant_tools
+    out = str(assistant_tools.run("remember", {"fact": args.fact}, said or f"remember {args.fact}"))
+    ok = out.startswith("Remembered:")
+    return ok, out, ok, "assistant_tools_remember", {"fact_len": len(args.fact)}
+
+
+@_register("set_reminder", "Schedule a future reminder in existing ultron.db reminders.", SetReminderArgs, risk="reversible")
+def _tool_set_reminder(args: SetReminderArgs, *, runner: Callable | None = None, conv: str = "", said: str = "", **_kw):
+    from ultron.server.ultron_safety import looks_secret
+    if looks_secret(args.text):
+        return False, "I don't store passwords, codes or keys in reminders.", True, "secret_blocked", {}
+    payload = {"text": args.text, "in_minutes": args.in_minutes}
+    if runner is not None:
+        out = str(runner(conv, "set_reminder", payload, said or f"remind me {args.text}"))
+        ok = out.startswith("Reminder set")
+        return ok, out, ok, "delegated_run_tool", payload
+    from ultron.server import assistant_tools
+    out = str(assistant_tools.run("set_reminder", payload, said or f"remind me {args.text}"))
+    ok = out.startswith("Reminder set")
+    return ok, out, ok, "assistant_tools_reminder", payload
+
+
+@_register("list_reminders", "List pending reminders from existing ultron.db.", EmptyArgs, risk="read_only")
+def _tool_list_reminders(_args: EmptyArgs, *, runner: Callable | None = None, conv: str = "", said: str = "", **_kw):
+    if runner is not None:
+        out = runner(conv, "list_reminders", {}, said or "list reminders")
+        return True, str(out), True, "delegated_run_tool", {}
+    from ultron.server import assistant_tools
+    data = assistant_tools.run("list_reminders", {}, said or "list reminders")
+    items = data.get("reminders", []) if isinstance(data, dict) else []
+    msg = (
+        "Pending reminders: " + " | ".join(f"{r['when']}: {r['text']}" for r in items)
+        if items
+        else "No pending reminders."
+    )
+    return True, msg, True, f"count={len(items)}", {"count": len(items)}
+
+
+@_register("recall", "List user-saved facts from existing ultron.db memory.", EmptyArgs, risk="read_only")
+def _tool_recall(_args: EmptyArgs, *, runner: Callable | None = None, conv: str = "", said: str = "", **_kw):
+    if runner is not None:
+        out = runner(conv, "recall", {}, said or "recall")
+        return True, str(out), True, "delegated_run_tool", {}
+    from ultron.server import assistant_tools
+    data = assistant_tools.run("recall", {}, said or "recall")
+    facts = data.get("remembered", []) if isinstance(data, dict) else []
+    msg = "Remembered: " + "; ".join(facts) if facts else "I have nothing saved yet."
+    return True, msg, True, f"count={len(facts)}", {"count": len(facts)}
+
+
+@_register("observe_window", "Observe visible controls (and optional single readable document text) in the active window via UI Automation.", ObserveWindowArgs, risk="read_only")
+def _tool_observe_window(args: ObserveWindowArgs, *, conv: str = "", **_kw):
+    from ultron.server import echo_actions
+    try:
+        out = echo_actions.observe_window(read_text=args.read_text, conv=conv)
+        ok = "cannot find an active desktop window" not in out.lower()
+        return ok, out, ok, "uia_observation", {"read_text": args.read_text}
+    except Exception as exc:
+        return False, f"Active-window observation failed ({type(exc).__name__}).", False, type(exc).__name__, {}
 
 
 def list_tools() -> list[str]:
@@ -414,7 +534,15 @@ def json_schemas() -> list[dict[str, Any]]:
     ]
 
 
-def execute(name: str, raw_args: dict[str, Any], *, approved: bool = False) -> ToolResult:
+def execute(
+    name: str,
+    raw_args: dict[str, Any],
+    *,
+    approved: bool = False,
+    runner: Callable | None = None,
+    conv: str = "",
+    said: str = "",
+) -> ToolResult:
     """Validate arguments strictly with Pydantic, enforce Guardian gates, execute, and verify post-conditions."""
     from ultron import owner_lock
     from ultron.server.ultron_safety import redact
@@ -468,7 +596,13 @@ def execute(name: str, raw_args: dict[str, Any], *, approved: bool = False) -> T
             verification_detail="approval_required",
             duration_ms=int((time.perf_counter() - t0) * 1000),
         )
-    ok, output, verified, detail, data = tool.handler(parsed, approved=approved)
+    ok, output, verified, detail, data = tool.handler(
+        parsed,
+        approved=approved,
+        runner=runner,
+        conv=conv,
+        said=said,
+    )
     return ToolResult(
         tool=name,
         ok=ok,

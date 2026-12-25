@@ -187,6 +187,71 @@ class ElevenLabsTTSBackend(TTSBackend):
             metadata={"backend": "elevenlabs", "model": self._model},
         )
 
+    def synthesize_stream(
+        self,
+        text: str,
+        *,
+        voice_id: str = "",
+        speed: float = 1.0,
+        stability: float | None = None,
+        similarity_boost: float | None = None,
+        chunk_size: int = 4096,
+        cancel_event: Any = None,
+        on_response: Callable[[Any], None] | None = None,
+    ):
+        """Yield raw 24 kHz 16-bit mono PCM chunks via ElevenLabs' /stream endpoint.
+
+        Supports immediate cancellation via ``cancel_event`` and optional
+        ``on_response`` callback so callers can close the socket on interrupt.
+        """
+        key = _normalize_api_key(self._api_key)
+        if not key:
+            raise RuntimeError("ELEVENLABS_API_KEY not set")
+        if _KOKORO_VOICE_RE.match(voice_id):
+            voice_id = ""
+        voice_id = voice_id or self._voice_id or _DEFAULT_VOICE_ID
+        voice_settings: dict[str, float] = {}
+        if speed != 1.0:
+            voice_settings["speed"] = max(0.7, min(1.2, speed))
+        if stability is not None:
+            voice_settings["stability"] = max(0.0, min(1.0, float(stability)))
+        if similarity_boost is not None:
+            voice_settings["similarity_boost"] = max(0.0, min(1.0, float(similarity_boost)))
+        try:
+            with httpx.stream(
+                "POST",
+                f"{_ELEVENLABS_API_BASE}/text-to-speech/{voice_id}/stream",
+                headers={"xi-api-key": key},
+                params={
+                    "output_format": f"pcm_{_PCM_SAMPLE_RATE}",
+                    "optimize_streaming_latency": 3,
+                },
+                json={
+                    "text": text,
+                    "model_id": self._model,
+                    **({"voice_settings": voice_settings} if voice_settings else {}),
+                },
+                timeout=httpx.Timeout(20.0, connect=5.0),
+            ) as response:
+                if on_response is not None:
+                    on_response(response)
+                response.raise_for_status()
+                for chunk in response.iter_bytes(chunk_size=chunk_size):
+                    if cancel_event is not None and cancel_event.is_set():
+                        return
+                    if chunk:
+                        yield chunk
+        except httpx.HTTPStatusError as exc:
+            raise RuntimeError(
+                f"ElevenLabs stream failed (HTTP {exc.response.status_code})"
+            ) from None
+        except Exception as exc:
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            raise RuntimeError(
+                f"ElevenLabs stream failed ({type(exc).__name__})"
+            ) from None
+
     def available_voices(self) -> List[str]:
         if not self._api_key:
             return []

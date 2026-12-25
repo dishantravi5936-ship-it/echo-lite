@@ -50,13 +50,16 @@ BRAIN_MODEL = os.environ.get("ULTRON_BRAIN_MODEL", CLOUD_MODEL)
 # Any OpenAI-compatible provider instead of OmniRoute: ULTRON_PROVIDER=gemini and its
 # key in ~/.openjarvis/cloud-keys.env (ULTRON_BRAIN_MODEL picks another model).
 # ponytail: one provider at a time; failover across providers is OmniRoute's job (#50).
+from ultron.server.echo_settings import DEFAULT_GEMINI_MODEL as _DEFAULT_GEMINI_MODEL
+
+
 PROVIDERS = {  # name: (OpenAI-compatible base URL, key name, default model)
-    # Defaults checked 2026-12-16; models come and go, so ULTRON_BRAIN_MODEL overrides.
+    # Single authoritative Gemini default lives in echo_settings.DEFAULT_GEMINI_MODEL.
     "openai": ("https://api.openai.com/v1", "OPENAI_API_KEY", "gpt-6-luna"),
     "gemini": (
         "https://generativelanguage.googleapis.com/v1beta/openai",
         "GEMINI_API_KEY",
-        "gemini-3.8-flash",
+        _DEFAULT_GEMINI_MODEL,
     ),
     "claude": ("https://api.anthropic.com/v1", "ANTHROPIC_API_KEY", "claude-haiku-5-5"),
     "glm": ("https://api.z.ai/api/paas/v4", "ZAI_API_KEY", "glm-5.3-flash"),
@@ -2249,8 +2252,10 @@ _ECHO_CONTROL = {"stop_at": 0.0, "quit_at": 0.0}
 def echo_stop(request: Request):
     _check(request, json_body=True)
     _local_only(request)
+    from ultron.speech.session import get_speech_manager
+    cancelled_speech, cancel_ms = get_speech_manager().cancel()
     _ECHO_CONTROL["stop_at"] = time.time()
-    return {"ok": True}
+    return {"ok": True, "cancelled_speech": cancelled_speech, "cancel_ms": cancel_ms}
 
 
 @ultron_router.post("/v1/echo/cancel")
@@ -2258,9 +2263,11 @@ def echo_cancel(request: Request):
     _check(request, json_body=True)
     _local_only(request)
     from ultron.server import echo_planner
+    from ultron.speech.session import get_speech_manager
     had_task = echo_planner.cancel_active()
+    cancelled_speech, cancel_ms = get_speech_manager().cancel()
     _ECHO_CONTROL["stop_at"] = time.time()
-    return {"ok": True, "cancelled_task": had_task}
+    return {"ok": True, "cancelled_task": had_task, "cancelled_speech": cancelled_speech, "cancel_ms": cancel_ms}
 
 
 @ultron_router.post("/v1/echo/quit")
@@ -2297,12 +2304,14 @@ def echo_get_resources(request: Request):
     _check(request)
     _local_only(request)
     from ultron.server import echo_actions, echo_planner, echo_resources
+    from ultron.speech.session import get_speech_manager
     return {
         **echo_resources.snapshot(),
         "cuda": echo_resources.cuda_capabilities(),
         "active_task": echo_planner.active_task(),
         "last_task": echo_planner.last_task(),
         "last_route": echo_actions.last_route(),
+        "speech_session": get_speech_manager().status(),
     }
 
 
@@ -2390,18 +2399,36 @@ def ultron_speak(req: _SpeakRequest, request: Request) -> Response:
 
     if os.environ.get("ECHO_LITE") == "1":
         from ultron.server import echo_settings
+        from ultron.speech.session import get_speech_manager
         cfg = echo_settings.get()
         if not cfg.get("speaking_enabled", True) or cfg.get("dnd", False):
             return Response(status_code=204, headers={"Cache-Control": "no-store", "X-ECHO-Speech-Provider": "muted"})
-        audio = echo_settings.online_speech(req.text)
-        provider = "elevenlabs"
-        if audio is None:
-            provider = "sapi"
-            try:
-                audio = ultron_voice.sapi_wav(req.text)
-            except Exception:
-                raise HTTPException(503, "Windows speech unavailable; try the local browser voice.") from None
-        return Response(audio, media_type="audio/wav", headers={"Cache-Control": "no-store", "X-ECHO-Speech-Provider": provider})
+        mgr = get_speech_manager()
+        session = mgr.start(provider="tts", text=req.text)
+        try:
+            audio = echo_settings.online_speech(req.text)
+            provider = "elevenlabs"
+            if session.cancelled or not mgr.is_current(session.session_id):
+                return Response(status_code=204, headers={"Cache-Control": "no-store", "X-ECHO-Speech-Provider": "cancelled"})
+            if audio is None:
+                provider = "sapi"
+                try:
+                    audio = ultron_voice.sapi_wav(req.text)
+                except Exception:
+                    raise HTTPException(503, "Windows speech unavailable; try the local browser voice.") from None
+            if session.cancelled or not mgr.is_current(session.session_id):
+                return Response(status_code=204, headers={"Cache-Control": "no-store", "X-ECHO-Speech-Provider": "cancelled"})
+            return Response(
+                audio,
+                media_type="audio/wav",
+                headers={
+                    "Cache-Control": "no-store",
+                    "X-ECHO-Speech-Provider": provider,
+                    "X-ECHO-Speech-Session": str(session.session_id),
+                },
+            )
+        finally:
+            mgr.finish(session.session_id)
     try:
         audio, sr = ultron_voice.synth(req.text)
     except Exception as exc:
@@ -2412,6 +2439,73 @@ def ultron_speak(req: _SpeakRequest, request: Request) -> Response:
         media_type="audio/wav",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@ultron_router.post("/v1/ultron/speak/stream")
+def ultron_speak_stream(req: _SpeakRequest, request: Request) -> Response:
+    """Chunked PCM stream (ElevenLabs /stream) or WAV fallback (Windows SAPI).
+
+    True chunked synthesis streaming is returned when ElevenLabs is approved and
+    available (``audio/pcm;rate=24000;channels=1;format=s16le``). Offline mode
+    falls back cleanly to complete local Windows SAPI WAV.
+    """
+    _check(request, json_body=True)
+    from ultron import ultron_voice
+    from ultron.server import echo_settings
+    from ultron.speech.session import get_speech_manager
+
+    cfg = echo_settings.get()
+    if not cfg.get("speaking_enabled", True) or cfg.get("dnd", False):
+        return Response(status_code=204, headers={"Cache-Control": "no-store", "X-ECHO-Speech-Provider": "muted"})
+
+    mgr = get_speech_manager()
+    session = mgr.start(provider="elevenlabs-stream", text=req.text)
+    stream_iter = echo_settings.online_speech_stream(
+        req.text,
+        cancel_event=session.cancel_event,
+        on_response=lambda resp: session.add_abort_hook(resp.close),
+    )
+    if stream_iter is not None:
+        def _pcm_chunks():
+            try:
+                for chunk in stream_iter:
+                    if session.cancelled or not mgr.is_current(session.session_id):
+                        break
+                    yield chunk
+            except Exception:
+                logger.warning("ElevenLabs streaming interrupted; caller may fall back to SAPI")
+            finally:
+                mgr.finish(session.session_id)
+
+        return StreamingResponse(
+            _pcm_chunks(),
+            media_type="application/octet-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+                "X-ECHO-Speech-Provider": "elevenlabs-stream",
+                "X-ECHO-Audio-Format": "pcm_s16le_24000_mono",
+                "X-ECHO-Speech-Session": str(session.session_id),
+            },
+        )
+
+    try:
+        audio = ultron_voice.sapi_wav(req.text)
+        if session.cancelled or not mgr.is_current(session.session_id):
+            return Response(status_code=204, headers={"Cache-Control": "no-store", "X-ECHO-Speech-Provider": "cancelled"})
+        return Response(
+            audio,
+            media_type="audio/wav",
+            headers={
+                "Cache-Control": "no-store",
+                "X-ECHO-Speech-Provider": "sapi",
+                "X-ECHO-Speech-Session": str(session.session_id),
+            },
+        )
+    except Exception:
+        raise HTTPException(503, "Windows speech unavailable; try the local browser voice.") from None
+    finally:
+        mgr.finish(session.session_id)
 
 
 @ultron_router.get("/v1/ultron/actions")
