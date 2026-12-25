@@ -53,3 +53,17 @@ def test_cuda_capabilities_reports_backend_flags():
     for key in ("gpu_detected", "ollama_gpu_capable", "pytorch_cuda", "ctranslate2_cuda_devices", "cublas12_present", "whisper_recommended_device"):
         assert key in caps
     assert caps["whisper_recommended_device"] in {"cuda", "cpu"}
+
+
+def test_vram_slot_mutual_exclusion():
+    assert echo_resources.vram_owner() == ""
+    with echo_resources.vram_slot("llm") as acquired_llm:
+        assert acquired_llm is True
+        assert echo_resources.vram_owner() == "llm"
+        # Same owner may re-enter; competing vision workload is blocked.
+        with echo_resources.vram_slot("llm") as reentered:
+            assert reentered is True
+        with echo_resources.vram_slot("vision") as acquired_vision:
+            assert acquired_vision is False
+        assert echo_resources.vram_owner() == "llm"
+    assert echo_resources.vram_owner() == ""

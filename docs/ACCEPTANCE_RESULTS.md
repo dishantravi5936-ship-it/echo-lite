@@ -121,3 +121,11 @@ The owner reported legacy Ultron and weather examples and a loop between pages f
   - `CPU_ONLY` Ollama benchmark (`BLOCKED` by low host free RAM: `1,358 MiB` free).
   - Dedicated local OCR engine (`easyocr` / `pytesseract` / `rapidocr_onnxruntime`): `NOT IMPLEMENTED` (screen perception uses Windows UI Automation + opt-in local Qwen vision).
   - `TestGemmaCppLive` (4 tests): `BLOCKED` (unconfigured optional Kaggle weights).
+
+## Audit-aligned Phase 1: Typed tools, VRAM mutex & benchmark harness — 2026-12-25
+
+- **Pydantic typed tool registry** ([echo_tools.py](file:///d:/echo-lite/src/ultron/server/echo_tools.py)): `PASS` (unit tests + benchmark). Strict `extra="forbid"` schemas for `set_mode`, `set_mic`, `set_dnd`, `set_speaking`, `create_folder`, `write_file` (SHA-256 verified), `read_file` (secret-redacted), `rename_file` (no overwrite, verified src removed + dst exists), `arithmetic`, and `system_status`. Exports OpenAI/Ollama JSON schemas (`json_schemas()`) and returns `ToolResult` with explicit `verified`, `verification_detail`, and `llm_calls=0`.
+- **Single-model VRAM mutual exclusion** ([echo_resources.py](file:///d:/echo-lite/src/ultron/server/echo_resources.py)): `PASS` (unit test). Added `vram_slot(owner)` / `vram_owner()` preventing overlapping GPU workloads (e.g. `llm` vs `vision`).
+- **Repeatable benchmark harness** ([echo_benchmark.py](file:///d:/echo-lite/scripts/echo_benchmark.py)): `PASS` (live run). All 6 deterministic benchmarks hit `1.0` `ok_rate`, `1.0` `verified_rate`, and `0` LLM calls with sub-3 ms medians.
+- **Installed-package discovery**: confirmed `pydantic 2.14.3`, `kokoro 0.9.4`, and `openwakeword` are already installed in `.venv` (no large downloads needed to prototype local Kokoro streaming TTS next).
+- **Context cap confirmed**: `launch-echo.cmd` already sets `ULTRON_NUM_CTX=3072` (< 8,192 recommended cap) and `ULTRON_LOCAL_KEEP_ALIVE=20s`.

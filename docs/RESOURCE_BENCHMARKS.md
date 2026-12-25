@@ -99,3 +99,18 @@ Measured on Windows 11, 15.23 GiB RAM (`1,358 MiB` free, `91.3%` used, `pressure
 | `cuda_capabilities` | 3 | 2,649.47 | 6.37 | 7,935.69 | Cold `torch`/`ctranslate2` import on sample 1 |
 
 Process footprint during benchmark: `234 MiB` RSS, `565 MiB` private working set.
+
+## Phase 1 typed-tool benchmark harness (`scripts/echo_benchmark.py -n 10`) — 2026-12-25
+
+Measured on Windows 11 (`10.0.26200`), Python `3.12.16`, RTX 3050 6GB (`0 / 6,144 MiB` VRAM used, `6,001 MiB` free), host RAM `1,651 -> 1,631 / 15,599 MiB` free (`45 MiB` harness RSS, `32 MiB` private):
+
+| Tool / Benchmark | n | Avg (ms) | Median (ms) | P95 (ms) | OK Rate | Verified Rate | LLM Calls |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `intent_classify` | 10 | 0.004 | 0.003 | 0.015 | 1.0 | 1.0 | 0 |
+| `tool_arithmetic` | 10 | 0.397 | 0.015 | 3.736 | 1.0 | 1.0 | 0 |
+| `tool_create_folder` | 10 | 0.941 | 0.680 | 3.170 | 1.0 | 1.0 | 0 |
+| `tool_write_file` (incl. SHA-256) | 10 | 2.738 | 2.669 | 4.373 | 1.0 | 1.0 | 0 |
+| `tool_read_file` | 10 | 3.532 | 2.283 | 15.059 | 1.0 | 1.0 | 0 |
+| `tool_system_status` | 10 | 39.147 | 0.213 | 388.625 | 1.0 | 1.0 | 0 |
+
+Note: `launch-echo.cmd` already caps `ULTRON_NUM_CTX=3072` (well below the 8,192 cap recommended in the independent audit) and `ULTRON_LOCAL_KEEP_ALIVE=20s`. Also confirmed `kokoro 0.9.4` and `openwakeword` are **already installed** in `.venv`.

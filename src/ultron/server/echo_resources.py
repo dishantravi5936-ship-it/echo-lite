@@ -13,6 +13,7 @@ from typing import Iterator
 import psutil
 
 _LOCK = threading.Lock()
+_VRAM_OWNER = ""
 _ACTIVE_INFERENCES = 0
 _ACTIVE_MODEL = ""
 _GPU_CACHE: tuple[float, dict] = (0.0, {})
@@ -140,6 +141,37 @@ def active_inference_count() -> int:
 def can_unload_idle() -> bool:
     """Only allow idle model eviction when no response is currently streaming."""
     return active_inference_count() == 0
+
+
+def vram_owner() -> str:
+    """Return the current exclusive VRAM owner ('llm', 'vision', 'stt', or '')."""
+    with _LOCK:
+        return _VRAM_OWNER
+
+
+@contextmanager
+def vram_slot(owner: str) -> Iterator[bool]:
+    """Enforce single-model VRAM mutual exclusion (e.g. LLM and vision never overlap).
+
+    Yields True if the slot was acquired (or already held by the same owner),
+    False if another GPU workload currently holds VRAM.
+    """
+    global _VRAM_OWNER
+    acquired = False
+    with _LOCK:
+        if not _VRAM_OWNER or _VRAM_OWNER == owner:
+            was_empty = not _VRAM_OWNER
+            _VRAM_OWNER = owner
+            acquired = True
+        else:
+            was_empty = False
+    try:
+        yield acquired
+    finally:
+        if acquired and was_empty:
+            with _LOCK:
+                if _VRAM_OWNER == owner:
+                    _VRAM_OWNER = ""
 
 
 def snapshot(force_gpu: bool = False) -> dict:
