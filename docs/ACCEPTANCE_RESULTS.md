@@ -129,3 +129,18 @@ The owner reported legacy Ultron and weather examples and a loop between pages f
 - **Repeatable benchmark harness** ([echo_benchmark.py](file:///d:/echo-lite/scripts/echo_benchmark.py)): `PASS` (live run). All 6 deterministic benchmarks hit `1.0` `ok_rate`, `1.0` `verified_rate`, and `0` LLM calls with sub-3 ms medians.
 - **Installed-package discovery**: confirmed `pydantic 2.14.3`, `kokoro 0.9.4`, and `openwakeword` are already installed in `.venv` (no large downloads needed to prototype local Kokoro streaming TTS next).
 - **Context cap confirmed**: `launch-echo.cmd` already sets `ULTRON_NUM_CTX=3072` (< 8,192 recommended cap) and `ULTRON_LOCAL_KEEP_ALIVE=20s`.
+
+## Milestone M1 (R0-1..R0-4 + T1-1..T1-3) — 2026-12-25
+
+- **R0-1 Repository map**: [MODULE_MAP.md](file:///d:/echo-lite/docs/MODULE_MAP.md) — `PASS` (35 `@ultron_router` routes mapped; `"open notepad"` and `"what time is it"` traced).
+- **R0-2 Dependency audit**: [DEP_AUDIT.md](file:///d:/echo-lite/docs/DEP_AUDIT.md) — `PASS` (170 distributions audited via `importlib.metadata`; duplicate TTS stacks flagged: Kokoro + `edge_tts` + ElevenLabs + SAPI).
+- **R0-3 Benchmark harness**: `benchmarks/run.py` (`python -m benchmarks.run --scenario <name>`) writes JSONL stage timings + RAM/VRAM snapshots to `benchmarks/logs/<date>/` — `PASS`.
+- **R0-4 RAM profile**: [RAM_PROFILE.md](file:///d:/echo-lite/docs/RAM_PROFILE.md) — `PASS` (`tracemalloc` peak `15.89 MiB`, host RAM `2,224 MiB` free at profile time, answers (a)/(b)/(c) recorded).
+- **T1-1 `IntentRouter`** ([router.py](file:///d:/echo-lite/src/ultron/server/router.py)): `PASS` — **60/60 (100%)** on B1-1 eval set (`>= 95%`), Layer-1 p50 `< 5 ms`, `llm_calls=0`, open-ended queries return `layer="llm"`, `reason_code="no_deterministic_match"`.
+- **T1-3 Fault-injection verifiers**: `PASS` — missing file, missing rename source, overwrite collision, secret-like content, and unsupported extension all rejected honestly (0 silent successes).
+- **Live benchmark harness results** (`benchmarks/logs/2026-12-25/`):
+  - `open_notepad`: `router=0.089 ms`, `exec=119.69 ms`, `verify=0.012 ms`, **`total=133.448 ms`**, `llm_calls=0`, `verified=true` (disposable process terminated).
+  - `chrome_youtube_search` *(route-only in harness; live Playwright navigation previously verified separately)*: `router=0.083 ms`, `reason_code=l1:browser_search_explicit`, `llm_calls=0`.
+  - `arithmetic`: `total=0.175 ms`, `llm_calls=0`, `verified=true`.
+  - `file_roundtrip`: `total=22.96 ms`, `llm_calls=0`, `sha256_match=True`.
+- **Tests**: **34 passed in 7.53 s** (`test_intent_router`, `test_echo_tools`, `test_echo_planner`, `test_echo_resources`, `test_echo_settings`, `test_echo_actions`).
