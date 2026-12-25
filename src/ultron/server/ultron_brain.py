@@ -687,7 +687,10 @@ def _local_stream(messages: list[dict[str, Any]], tools: list[dict[str, Any]] | 
         yield message
         return {"role": "assistant", "content": message}
     try:
-        return (yield from _local_stream_impl(messages, tools))
+        from ultron.server import echo_resources
+        with echo_resources.track_inference(LOCAL_MODEL):
+            _BRAIN["provider"] = "ollama"
+            return (yield from _local_stream_impl(messages, tools))
     finally:
         _LOCAL_INFERENCE_LOCK.release()
 
@@ -2241,6 +2244,16 @@ def echo_stop(request: Request):
     _local_only(request)
     _ECHO_CONTROL["stop_at"] = time.time()
     return {"ok": True}
+
+
+@ultron_router.post("/v1/echo/cancel")
+def echo_cancel(request: Request):
+    _check(request, json_body=True)
+    _local_only(request)
+    from ultron.server import echo_planner
+    had_task = echo_planner.cancel_active()
+    _ECHO_CONTROL["stop_at"] = time.time()
+    return {"ok": True, "cancelled_task": had_task}
 
 
 @ultron_router.post("/v1/echo/quit")

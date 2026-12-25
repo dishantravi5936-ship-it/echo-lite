@@ -57,6 +57,39 @@ def _browser_job(action: str, query: str = "", browser: str | None = None) -> st
             worker._echo_last_host = ""
             page.bring_to_front()
             return f"Opened a new tab in {selected.title()}."
+        if operation == "list_tabs":
+            pages = list(worker._ctx.pages)
+            if not pages:
+                return f"No open tabs in {selected.title()}."
+            items = [f"{i + 1}: {(p.title() or urlparse(p.url).hostname or 'blank')[:45]}" for i, p in enumerate(pages[:8])]
+            return f"Open tabs in {selected.title()}: " + " | ".join(items)
+        if operation == "switch_tab":
+            pages = list(worker._ctx.pages)
+            if not pages:
+                return f"No open tabs in {selected.title()}."
+            if query == "next":
+                cur = pages.index(page) if page in pages else -1
+                target_page = pages[(cur + 1) % len(pages)]
+            else:
+                idx = int(query) - 1 if query.isdigit() else -1
+                if not 0 <= idx < len(pages):
+                    return f"Tab number must be between 1 and {len(pages)}."
+                target_page = pages[idx]
+            worker._active = target_page
+            worker._echo_last_host = (urlparse(target_page.url).hostname or "").lower()
+            target_page.bring_to_front()
+            return f"Switched to tab: {(target_page.title() or target_page.url)[:60]}."
+        if operation == "list_results":
+            if not youtube_host(host) or urlparse(page.url).path != "/results":
+                return "Search YouTube first to list visible results."
+            links = page.locator('ytd-video-renderer a#video-title[href*="watch?v="]')
+            found = []
+            for i in range(min(links.count(), 5)):
+                item = links.nth(i)
+                title = (item.get_attribute("title") or item.inner_text()).strip()
+                if title:
+                    found.append(f"{i + 1}. {title[:65]}")
+            return "YouTube results: " + " | ".join(found) if found else "No visible YouTube results found."
         if operation in {"open", "google", "youtube", "search"}:
             youtube = operation == "youtube" or (operation == "search" and youtube_host(host))
             url = query if operation == "open" else (f"https://www.youtube.com/results?search_query={quote_plus(query)}" if youtube else f"https://www.google.com/search?q={quote_plus(query)}")
@@ -367,6 +400,53 @@ def handle(conv: str, text: str, said: str, run_tool) -> str | None:
         if not matches:
             return f"No files matching {m[1].strip()} were found in the demo workspace or Documents."
         return "Found: " + "; ".join(matches)
+    if m := re.fullmatch(r"read (?:the )?file ([\w .-]{1,100})", text, re.I):
+        from ultron.server.ultron_safety import looks_secret, redact
+        target_file = (_WORKSPACE / m[1].strip()).resolve()
+        if target_file.parent != _WORKSPACE.resolve() or not target_file.is_file():
+            return f"File {m[1].strip()} was not found in the demo workspace."
+        if target_file.suffix.lower() not in {".txt", ".md", ".json", ".csv", ".log"}:
+            return "Only plain text files (.txt, .md, .json, .csv, .log) can be read directly."
+        content = target_file.read_text(encoding="utf-8", errors="replace")[:1500].strip()
+        if not content:
+            return f"{target_file.name} is empty."
+        if looks_secret(content):
+            return f"{target_file.name} may contain sensitive data, so I did not display it."
+        return f"Contents of {target_file.name}: {redact(content)}"
+    if m := re.fullmatch(r"rename (?:the )?file ([\w .-]{1,100}) to ([\w .-]{1,100})", text, re.I):
+        src = (_WORKSPACE / m[1].strip()).resolve()
+        dst = (_WORKSPACE / m[2].strip()).resolve()
+        if src.parent != _WORKSPACE.resolve() or dst.parent != _WORKSPACE.resolve():
+            return "Rename is restricted to simple filenames inside the demo workspace."
+        if not src.is_file():
+            return f"File {m[1].strip()} was not found in the demo workspace."
+        if dst.exists():
+            return f"{dst.name} already exists. Choose a different name."
+        src.rename(dst)
+        return f"Renamed {src.name} to {dst.name}."
+    if m := re.fullmatch(r"move (?:the )?file ([\w .-]{1,100}) to (?:folder )?([\w .-]{1,80})", text, re.I):
+        src = (_WORKSPACE / m[1].strip()).resolve()
+        folder = (_WORKSPACE / m[2].strip()).resolve()
+        if src.parent != _WORKSPACE.resolve() or folder.parent != _WORKSPACE.resolve():
+            return "Move is restricted to the demo workspace."
+        if not src.is_file():
+            return f"File {m[1].strip()} was not found in the demo workspace."
+        folder.mkdir(parents=True, exist_ok=True)
+        dst = folder / src.name
+        if dst.exists():
+            return f"{dst.name} already exists in {folder.name}."
+        src.rename(dst)
+        return f"Moved {src.name} to {folder.name}."
+    if re.match(r"^(?:delete|remove)\s+(?:the\s+)?(?:file|folder)\s+", low):
+        return "Deleting files or folders requires explicit owner confirmation. No changes were made."
+    if low in {"list tabs", "list open tabs", "show tabs", "which tabs are open"}:
+        return _browser_job("list_tabs")
+    if low in {"next tab", "switch to next tab"}:
+        return _browser_job("switch_tab", "next")
+    if m := re.fullmatch(r"switch (?:to )?tab (\d+)", low):
+        return _browser_job("switch_tab", m[1])
+    if low in {"list youtube results", "read youtube results", "list search results", "read search results"}:
+        return _browser_job("list_results")
     # Whisper may omit the colon in a spoken "Ask Gemini ...".
     if m := re.fullmatch(r"(?:ask gemini(?: \(public\))?|public gemini)(?:\s*[:,-]\s*|\s+(?:to\s+)?)(.+)", text, re.I):
         return echo_settings.public_reason(m[1])

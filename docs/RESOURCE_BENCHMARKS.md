@@ -84,3 +84,18 @@ Onboarding repair: the existing production HUD build and all 164 frontend tests 
 | ElevenLabs `Matilda` (`XrExE9yKIg1WjnnlVkGX`, `eleven_flash_v2_5`) preview WAV | Live | 9.41 | — | — | — | — | — | 280,912 bytes WAV |
 
 Host RAM started at 1,696 MiB free (`87.3%` used by external processes). `echo_resources.py` enforces admission control (`1,800 MiB` cold / `1,024 MiB` warm / `600 MiB` critical / `1,200 MiB` browser / `2,100 MiB` vision) and prevents idle unloading while an inference is active.
+
+## Autonomous capability & planner latency benchmarks — 2026-12-25
+
+Measured on Windows 11, 15.23 GiB RAM (`1,358 MiB` free, `91.3%` used, `pressure_level: elevated`), RTX 3050 6GB (`0 / 6,144 MiB` VRAM used, `6,001 MiB` free), Python 3.12.16:
+
+| Operation | Samples (n) | Avg (ms) | Median (ms) | P95 (ms) | Notes |
+| --- | --- | --- | --- | --- | --- |
+| `intent_classify` | 20 | 0.00 | 0.00 | 0.00 | Regex deterministic classifier |
+| `arithmetic_route` | 20 | 0.11 | 0.01 | 0.02 | Deterministic routing |
+| `capabilities_route` | 20 | 0.01 | 0.01 | 0.01 | Deterministic routing |
+| `split_steps_compound` | 20 | 0.03 | 0.01 | 0.01 | Preserves atomic browser commands |
+| `resource_snapshot_cached` | 5 | 392.74 | 0.13 | 1,962.91 | Cold `nvidia-smi` on sample 1; cached 0.13 ms |
+| `cuda_capabilities` | 3 | 2,649.47 | 6.37 | 7,935.69 | Cold `torch`/`ctranslate2` import on sample 1 |
+
+Process footprint during benchmark: `234 MiB` RSS, `565 MiB` private working set.

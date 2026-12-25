@@ -103,3 +103,21 @@ The owner reported legacy Ultron and weather examples and a loop between pages f
 - **Deterministic routing & desktop commands** ([echo_actions.py](file:///d:/echo-lite/src/ultron/server/echo_actions.py)): `PASS` (unit tests). Added deterministic `"stop/start listening"`, `"be quiet"` / DND, `"mute/unmute voice"`, `"system status"` (live RAM/VRAM), `"create folder <name>"` (workspace-scoped), and `"find file <name>"`.
 - **Regression suite**: **102 passed in 19.86 s** (`test_echo_resources`, `test_echo_settings`, `test_echo_actions`, `test_desktop_hud_launch`, `test_pilot_mode`, `test_ultron_echo`, `test_pc_browser_choice`, `test_brain_providers`, and all 4 ElevenLabs/voice speech suites).
 - **Remaining `OWNER TEST REQUIRED` items**: physical speaker confirmation of Matilda female voice playback, physical `"Hey ECHO, stop listening"` microphone release test, taskbar/window icon appearance in running Windows shell, and Chrome YouTube playback verification when free host RAM > 1,200 MiB.
+
+## Autonomous desktop capability & reliability sprint — 2026-12-25
+
+- **IMPLEMENTED & AUTOMATED TEST PASSED**:
+  - **Bounded multi-step planner & intent classifier** ([echo_planner.py](file:///d:/echo-lite/src/ultron/server/echo_planner.py)): classifies `ANSWER` / `SUGGEST` / `ASSIST` / `EXECUTE`, preserves atomic browser commands, caps plans at 5 steps, enforces per-step timeout, blocks destructive/external/financial steps with `approval_required`, and supports immediate cancellation via `POST /v1/echo/cancel`.
+  - **Workspace-scoped file operations** ([echo_actions.py](file:///d:/echo-lite/src/ultron/server/echo_actions.py)): `read file` (plain text, secret-redacted), `rename file ... to ...` (no overwrite), `move file ... to folder ...`, path-traversal guards, and explicit confirmation refusal for `delete`/`remove`.
+  - **Playwright browser tab & results controls** ([echo_actions.py](file:///d:/echo-lite/src/ultron/server/echo_actions.py)): `list tabs`, `next tab`, `switch to tab <n>`, and `list/read youtube results` on the real active Playwright context.
+  - **Active-inference tracking** ([ultron_brain.py](file:///d:/echo-lite/src/ultron/server/ultron_brain.py)): `_local_stream()` now wraps local inference in `echo_resources.track_inference(LOCAL_MODEL)` and updates `_BRAIN["provider"] = "ollama"`.
+  - **Regression suite**: **108 passed in 14.80 s** (`test_echo_planner`, `test_echo_resources`, `test_echo_settings`, `test_echo_actions`, `test_desktop_hud_launch`, `test_pilot_mode`, `test_ultron_echo`, `test_pc_browser_choice`, `test_brain_providers`, and all 4 ElevenLabs/voice speech suites).
+- **LIVE INTEGRATION VERIFIED**:
+  - `nvidia-smi` + `echo_resources.snapshot(force_gpu=True)` verified RTX 3050 6GB (`0 / 6,144 MiB` VRAM used, `6,001 MiB` free, `recommended_backend: cuda`).
+  - Prior checkpoint `4ad7e7b` verified live Ollama `qwen3.5:4b` 100% GPU offload (`28.9 tok/s` warm, `0.45 s` warm TTFT), Gemini `gemini-3.1-flash-lite` HTTP 200 (`8.39 s`), and ElevenLabs Matilda preview WAV (`280,912 bytes`).
+- **OWNER PHYSICAL TEST REQUIRED**:
+  - Audible playback of Matilda (`XrExE9yKIg1WjnnlVkGX`) voice, `"Hey ECHO, stop listening"` physical mic handle release, taskbar/title-bar icon appearance, and live Chrome YouTube playback/pause verification when free host RAM > 1,200 MiB.
+- **BLOCKED / NOT IMPLEMENTED**:
+  - `CPU_ONLY` Ollama benchmark (`BLOCKED` by low host free RAM: `1,358 MiB` free).
+  - Dedicated local OCR engine (`easyocr` / `pytesseract` / `rapidocr_onnxruntime`): `NOT IMPLEMENTED` (screen perception uses Windows UI Automation + opt-in local Qwen vision).
+  - `TestGemmaCppLive` (4 tests): `BLOCKED` (unconfigured optional Kaggle weights).
